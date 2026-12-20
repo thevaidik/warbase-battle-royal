@@ -616,7 +616,7 @@ export class HumanoidBotDirector {
       const moved = mdx * mdx + mdz * mdz > 0.015 * 0.015;
       const progDx = bot.x - brain.lastProgressPos[0];
       const progDz = bot.z - brain.lastProgressPos[2];
-      if (progDx * progDx + progDz * progDz > 0.65 * 0.65) {
+      if (crouch || progDx * progDx + progDz * progDz > 0.65 * 0.65) {
         brain.lastProgressPos[0] = bot.x;
         brain.lastProgressPos[1] = bot.y;
         brain.lastProgressPos[2] = bot.z;
@@ -1040,9 +1040,11 @@ export class HumanoidBotDirector {
     }
 
     if (target) {
-      if (!brain.visible && brain.lastTarget === target.username) {
-        brain.reactAt = Math.max(brain.reactAt, now + 200);
+      if (brain.lastTarget !== target.username) {
+        brain.reactAt = Math.max(brain.reactAt, now + 260);
         brain.firstShotGrace = true;
+      } else if (!brain.visible) {
+        brain.reactAt = Math.max(brain.reactAt, now + 150);
       }
       this.recordObservation(brain, target, dt, now);
     } else {
@@ -1052,9 +1054,11 @@ export class HumanoidBotDirector {
   }
 
   private recordObservation(brain: BotBrainState, target: BotActor, dt: number, now: number): void {
-    const invDt = dt > 0.005 ? 1 / dt : 0;
-    const estVx = Math.abs(target.vx) > 0.05 ? target.vx : clamp((target.x - brain.targetPrevPos[0]) * invDt, -11, 11);
-    const estVz = Math.abs(target.vz) > 0.05 ? target.vz : clamp((target.z - brain.targetPrevPos[2]) * invDt, -11, 11);
+    const sameTarget = brain.lastTarget === target.username;
+    const invDt = sameTarget && dt > 0.005 ? 1 / dt : 0;
+    const estVx = Math.abs(target.vx) > 0.05 ? target.vx : (sameTarget ? clamp((target.x - brain.targetPrevPos[0]) * invDt, -11, 11) : 0);
+    const estVz = Math.abs(target.vz) > 0.05 ? target.vz : (sameTarget ? clamp((target.z - brain.targetPrevPos[2]) * invDt, -11, 11) : 0);
+    brain.lastTarget = target.username;
     brain.targetPrevPos[0] = target.x;
     brain.targetPrevPos[1] = target.y;
     brain.targetPrevPos[2] = target.z;

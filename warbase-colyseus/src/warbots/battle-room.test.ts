@@ -86,7 +86,7 @@ test('Anti-cheat rejects legacy hit claims, enforces RPM/ammo, and resolves serv
   }
 });
 
-test('Anti-cheat enforces loot pickup distance and Battle Royale shrinking zone', async () => {
+test('Battle Royale keeps ground free of loot crates (matching WarBase) and rejects bogus loot pickups', async () => {
   const geo = loadWorldGeometry('arena', WARBOTS_MAPS);
   assert.ok(geo && geo.spawns.length > 0);
   const colyseus = await createTestServer();
@@ -94,21 +94,12 @@ test('Anti-cheat enforces loot pickup distance and Battle Royale shrinking zone'
     const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'BR', bots: 1 });
     const client = await colyseus.connectTo(room, { username: 'RoyaleOne', protocol_version: GAME_PROTOCOL_VERSION });
     const player = room.state.players.get('RoyaleOne')!;
-    const loot = [...room.state.loot.values()][0]!;
+    assert.equal(room.state.loot.size, 0);
 
-    player.x = loot.x + 25;
-    player.y = loot.y;
-    player.z = loot.z;
-    client.send('pickup_loot', { id: loot.id });
+    const ammoBefore = player.reserve_ammo;
+    client.send('pickup_loot', { id: 'loot_1' });
     await room.waitForNextPatch();
-    assert.equal(loot.active, true);
-
-    player.x = loot.x;
-    player.y = loot.y;
-    player.z = loot.z;
-    client.send('pickup_loot', { id: loot.id });
-    await room.waitForNextPatch();
-    assert.equal(loot.active, false);
+    assert.equal(player.reserve_ammo, ammoBefore);
   } finally {
     await colyseus.cleanup();
     await colyseus.shutdown();

@@ -22,7 +22,7 @@ import { anonymousJoinLimiter, canonicalizeUsername, gameMessageLimiter, roomCre
 import { getConfiguredBattleAdmission } from '../admission.js';
 import { CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS, normalizeChatChannel, pushChatHistory, sanitizeChatText, visibleChatHistoryForPlayer, type ChatMessageEntry } from '../chat.js';
 import { initBrZoneState, stepBrZone, type BrZoneControllerState } from './br-zone.js';
-import { spawnInitialBrLoot, tryPickupLoot } from './loot.js';
+import { tryPickupLoot } from './loot.js';
 import { invalidateDirectoryCache } from '../game-registry.js';
 
 class WarBotsMoveInput extends Schema {
@@ -194,9 +194,6 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const botFill = Number.isFinite(Number(options?.bots)) ? Math.max(0, Math.min(16, Number(options.bots))) : 6;
     this.botDirector = new HumanoidBotDirector(this.geometry, botFill);
 
-    if (this.roomMode === 'BR') {
-      spawnInitialBrLoot(this.geometry, this.state);
-    }
     this.patchRate = 50; // 20 Hz Colyseus patch broadcast
 
     this.onMessage('fire', (client, raw) => this.handleFire(client, raw));
