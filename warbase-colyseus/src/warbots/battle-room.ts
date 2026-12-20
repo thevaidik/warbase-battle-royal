@@ -653,7 +653,12 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     targetClient?.send('damaged', { amount: rawDamage, zone, attacker: attacker?.username ?? 'STORM' });
     attackerClient?.send('hit_confirmed', { target: target.username, damage: rawDamage, zone });
 
-    if (target.health > 0) return;
+    if (target.health > 0) {
+      if (target.is_bot) {
+        this.botDirector.onBotDamaged(target.username, attacker, Date.now());
+      }
+      return;
+    }
 
     target.is_dead = true;
     target.deaths++;
