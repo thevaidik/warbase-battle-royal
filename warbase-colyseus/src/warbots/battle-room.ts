@@ -6,20 +6,21 @@ import { RewindView } from '@colyseus/core/Rewind';
 import {
   WarBotsBattleState as BattleState,
   WARBOTS_PROTOCOL_VERSION as GAME_PROTOCOL_VERSION,
-  LootItemState,
   PRIVATE_VIEW_TAG,
   WarBotsPlayerState as PlayerState,
   WarBotsProjectileState as ProjectileState,
 } from './schema.js';
-import { loadWorldGeometry, WARBOTS_MAPS, type Vec3, type WorldGeometry } from '../world-geometry.js';
+import { createTraceOutput, loadWorldGeometry, WARBOTS_MAPS, type TraceOutput, type Vec3, type WorldGeometry } from '../world-geometry.js';
 import { traceSoldierHit, type HitZone } from './soldier-hitboxes.js';
-import { stepHumanoidMovement } from './humanoid-movement.js';
+import { stepHumanoidMovement, type HumanoidMoveInput } from './humanoid-movement.js';
 import { computeWeaponDamage, getWeapon, WEAPONS } from './weapons.js';
 import { grenadeDamageAt, GrenadeSimulation, validateGrenadeLaunch, type ThrowableKind } from '../grenade-simulation.js';
 import { HumanoidBotDirector, type BotActor, type BotShotEvent } from './bot-ai.js';
 import { anonymousJoinLimiter, canonicalizeUsername, gameMessageLimiter, roomCreationLimiter } from '../abuse-protection.js';
 import { getConfiguredBattleAdmission } from '../admission.js';
 import { CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS, normalizeChatChannel, pushChatHistory, sanitizeChatText, visibleChatHistoryForPlayer, type ChatMessageEntry } from '../chat.js';
+import { initBrZoneState, stepBrZone, type BrZoneControllerState } from './br-zone.js';
+import { spawnInitialBrLoot, tryPickupLoot } from './loot.js';
 
 class WarBotsMoveInput extends Schema {
   move_x = 0;
@@ -45,13 +46,6 @@ defineTypes(WarBotsMoveInput, {
 export const MAX_PENDING_MOVEMENT_INPUTS = 10;
 const MAX_JITTER_CATCHUP_TICKS = 6;
 const EMPTY_INPUT_JITTER_GRACE_TICKS = 8;
-
-const BR_ZONE_PHASES = [
-  { waitS: 20, shrinkS: 25, targetFraction: 0.65, dps: 3 },
-  { waitS: 15, shrinkS: 22, targetFraction: 0.40, dps: 6 },
-  { waitS: 12, shrinkS: 20, targetFraction: 0.18, dps: 10 },
-  { waitS: 10, shrinkS: 18, targetFraction: 0.04, dps: 16 },
-];
 
 type RoomMode = 'BR' | 'TDM' | 'FFA';
 
@@ -116,27 +110,46 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       ads: [0, 1],
     },
   });
+
   private geometry!: WorldGeometry;
   private grenadeSim!: GrenadeSimulation;
   private botDirector!: HumanoidBotDirector;
+  private brZone!: BrZoneControllerState;
   private readonly runtimeBySession = new Map<string, PlayerRuntime>();
   private readonly sessionByUsername = new Map<string, string>();
+  private readonly clientBySession = new Map<string, Client>();
   private readonly botZoneAccum = new Map<string, number>();
   private readonly chatHistory: ChatMessageEntry[] = [];
   private rewind: any;
   private roomMode: RoomMode = 'BR';
   private roomKey = '';
   private roomDisplayName = '';
-  private nextLootId = 1;
-  private zonePhaseElapsed = 0;
-  private zoneShrinking = false;
-  private zoneStartX = 0;
-  private zoneStartZ = 0;
-  private zoneStartRadius = 85;
-  private mapRadius = 85;
-  private mapCenterX = 0;
-  private mapCenterZ = 0;
   private botSyncAt = 0;
+
+  // Reusable per-room scratch buffers (avoid allocating on 20 Hz simulation / hitscan)
+  private readonly traceScratch: TraceOutput = createTraceOutput();
+  private readonly posScratch: [number, number, number] = [0, 0, 0];
+  private readonly velScratch: [number, number, number] = [0, 0, 0];
+  private readonly zoneCenterScratch: [number, number] = [0, 0];
+  private readonly moveInputScratch: HumanoidMoveInput = {
+    move_x: 0,
+    move_z: 0,
+    yaw: 0,
+    jump: false,
+    sprint: false,
+    crouch: false,
+    ads: false,
+    weapon_id: 'ak47',
+  };
+  private readonly slideScratch: NonNullable<Parameters<typeof stepHumanoidMovement>[6]> = {
+    slideTimer: 0,
+    slideCooldown: 0,
+    slideDirX: 0,
+    slideDirZ: 1,
+    coyoteTimer: 0,
+    wasSprinting: false,
+    wasCrouching: false,
+  };
 
   onCreate(options: any) {
     const requestedMap = String(options?.map ?? options?.map_name ?? 'industrial').trim().toLowerCase();
@@ -146,11 +159,11 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     this.roomKey = String(options?.room ?? `${this.roomMode.toLowerCase()}-${this.geometry.name}`).trim();
     this.roomDisplayName = String(options?.name ?? `${this.geometry.name.toUpperCase()} (${this.roomMode})`).trim().slice(0, 48);
 
-    const state = this.state;
-    state.map_name = this.geometry.name;
-    state.room_mode = this.roomMode;
-    state.room_state = 'active';
-    this.computeMapBounds(state);
+    this.state.map_name = this.geometry.name;
+    this.state.room_mode = this.roomMode;
+    this.state.room_state = 'active';
+    this.brZone = initBrZoneState(this.geometry, this.state);
+
     this.rewind = this.allowRewindState({ maxRewindMs: 400 });
     this.rewind.attachAll(this.state.players, { fields: ['x', 'y', 'z', 'pitch'], mode: 'snapshot', interpolate: 'linear' });
     this.rewind.attachAll(this.state.players, { fields: ['health', 'is_crouching'], mode: 'snapshot', interpolate: 'step' });
@@ -159,13 +172,13 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const botFill = Number.isFinite(Number(options?.bots)) ? Math.max(0, Math.min(16, Number(options.bots))) : 6;
     this.botDirector = new HumanoidBotDirector(this.geometry, botFill);
 
-    this.spawnInitialLoot();
+    if (this.roomMode === 'BR') {
+      spawnInitialBrLoot(this.geometry, this.state);
+    }
     this.patchRate = 50; // 20 Hz Colyseus patch broadcast
 
     this.onMessage('fire', (client, raw) => this.handleFire(client, raw));
-    this.onMessage('hit', (_client, _raw) => {
-      // Anti-cheat: client-claimed hits are ignored; server traces via RewindView.
-    });
+    this.onMessage('hit', () => { /* Authoritative RewindView only; ignore client hit claims. */ });
     this.onMessage('reload', (client) => this.handleReload(client));
     this.onMessage('select_weapon', (client, raw) => this.handleSelectWeapon(client, raw));
     this.onMessage('grenade', (client, raw) => this.handleGrenade(client, raw));
@@ -236,6 +249,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
 
     this.state.players.set(username, p);
     this.sessionByUsername.set(username, client.sessionId);
+    this.clientBySession.set(client.sessionId, client);
     this.runtimeBySession.set(client.sessionId, {
       username,
       ammoByWeapon: { [primary]: activeWeapon.magazine, [secondary]: WEAPONS.pistol.magazine },
@@ -279,6 +293,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   }
 
   onLeave(client: Client) {
+    this.clientBySession.delete(client.sessionId);
     const rt = this.runtimeBySession.get(client.sessionId);
     if (rt) {
       rt.reloadTimer?.clear();
@@ -295,68 +310,10 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     warbotsActiveRooms.delete(this.roomId);
   }
 
-  private computeMapBounds(state: BattleState): void {
-    let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    for (const s of this.geometry.spawns) {
-      if (s[0] < minX) minX = s[0];
-      if (s[0] > maxX) maxX = s[0];
-      if (s[2] < minZ) minZ = s[2];
-      if (s[2] > maxZ) maxZ = s[2];
-    }
-    this.mapCenterX = (minX + maxX) * 0.5;
-    this.mapCenterZ = (minZ + maxZ) * 0.5;
-    this.mapRadius = Math.max(45, Math.hypot(maxX - minX, maxZ - minZ) * 0.65);
-    state.zone_x = this.mapCenterX;
-    state.zone_z = this.mapCenterZ;
-    state.zone_radius = this.mapRadius;
-    state.target_zone_x = this.mapCenterX;
-    state.target_zone_z = this.mapCenterZ;
-    state.target_zone_radius = this.mapRadius * BR_ZONE_PHASES[0].targetFraction;
-    state.zone_phase = 0;
-    state.zone_damage = BR_ZONE_PHASES[0].dps;
-    this.zoneStartX = state.zone_x;
-    this.zoneStartZ = state.zone_z;
-    this.zoneStartRadius = state.zone_radius;
-  }
-
-  private spawnInitialLoot(): void {
-    if (this.roomMode !== 'BR') return;
-    const kinds: Array<{ kind: string; item: string; amount: number }> = [
-      { kind: 'weapon', item: 'm4', amount: 30 },
-      { kind: 'weapon', item: 'dmr', amount: 20 },
-      { kind: 'weapon', item: 'm2010', amount: 5 },
-      { kind: 'weapon', item: 'mp5', amount: 30 },
-      { kind: 'medkit', item: 'medkit', amount: 40 },
-      { kind: 'armor', item: 'plate', amount: 50 },
-      { kind: 'ammo', item: 'ammo_box', amount: 60 },
-      { kind: 'grenade', item: 'frag', amount: 1 },
-    ];
-    const spawns = this.geometry.spawns;
-    const total = Math.min(24, spawns.length * 2);
-    for (let i = 0; i < total; i++) {
-      const s = spawns[i % spawns.length];
-      const angle = (i * 2.39996) % (Math.PI * 2);
-      const offset = 1.6 + (i % 3) * 1.1;
-      const candX = s[0] + Math.cos(angle) * offset;
-      const candZ = s[2] + Math.sin(angle) * offset;
-      const y = this.geometry.floorHeight(candX, candZ, s[1] + 2.0) ?? s[1];
-      const spec = kinds[i % kinds.length];
-      const loot = new LootItemState();
-      loot.id = `loot_${this.nextLootId++}`;
-      loot.kind = spec.kind;
-      loot.item_id = spec.item;
-      loot.x = candX;
-      loot.y = y + 0.15;
-      loot.z = candZ;
-      loot.amount = spec.amount;
-      loot.active = true;
-      this.state.loot.set(loot.id, loot);
-    }
-  }
-
   private pickTeam(): string {
     if (this.roomMode === 'TDM') {
-      let a = 0, b = 0;
+      let a = 0;
+      let b = 0;
       for (const p of this.state.players.values()) {
         if (p.team === 'A') a++;
         else if (p.team === 'B') b++;
@@ -376,14 +333,16 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       this.syncBots();
     }
 
-    for (const client of this.clients) {
-      this.stepHumanInput(client, dt, now);
+    for (let i = 0; i < this.clients.length; i++) {
+      this.stepHumanInput(this.clients[i], dt, now);
     }
 
+    this.zoneCenterScratch[0] = this.state.zone_x;
+    this.zoneCenterScratch[1] = this.state.zone_z;
     this.botDirector.step(
       this.state.players as unknown as Map<string, BotActor>,
       this.roomMode,
-      [this.state.zone_x, this.state.zone_z],
+      this.zoneCenterScratch,
       this.state.zone_radius,
       dt,
       now,
@@ -403,9 +362,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     if (!rt || !p) return;
 
     const queue = this.inputs.get(client.sessionId);
-    while (queue.size > MAX_PENDING_MOVEMENT_INPUTS) {
-      queue.next();
-    }
+    while (queue.size > MAX_PENDING_MOVEMENT_INPUTS) queue.next();
 
     let stepsDue = 0;
     if (queue.size > 0) {
@@ -421,46 +378,53 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     }
 
     if (p.is_dead) {
-      while (queue.size > 0) {
-        queue.next();
-      }
+      while (queue.size > 0) queue.next();
       p.ack_input_sequence = queue.consumedCount;
       return;
     }
 
     let latestConsumed = queue.consumedCount;
-    for (let i = 0; i < Math.max(1, stepsDue); i++) {
+    const totalSteps = Math.max(1, stepsDue);
+    for (let i = 0; i < totalSteps; i++) {
       const input = stepsDue > 0 ? queue.next() : queue.latest;
       latestConsumed = queue.consumedCount;
 
       const yaw = clamp(input?.yaw ?? p.yaw, -Math.PI * 16, Math.PI * 16);
       const pitch = clamp(input?.pitch ?? p.pitch, -1.52, 1.52);
       const rawCrouch = (input?.crouch ?? 0) > 0.5;
+
+      this.posScratch[0] = p.x;
+      this.posScratch[1] = p.y;
+      this.posScratch[2] = p.z;
+      this.velScratch[0] = p.vx;
+      this.velScratch[1] = p.vy;
+      this.velScratch[2] = p.vz;
+
+      this.moveInputScratch.move_x = input?.move_x ?? 0;
+      this.moveInputScratch.move_z = input?.move_z ?? 0;
+      this.moveInputScratch.yaw = yaw;
+      this.moveInputScratch.jump = (input?.jump ?? 0) > 0.5;
+      this.moveInputScratch.sprint = (input?.sprint ?? 0) > 0.5;
+      this.moveInputScratch.crouch = rawCrouch;
+      this.moveInputScratch.ads = (input?.ads ?? 0) > 0.5;
+      this.moveInputScratch.weapon_id = p.weapon_id;
+
+      this.slideScratch.slideTimer = rt.slideTimer;
+      this.slideScratch.slideCooldown = rt.slideCooldown;
+      this.slideScratch.slideDirX = rt.slideDirX;
+      this.slideScratch.slideDirZ = rt.slideDirZ;
+      this.slideScratch.coyoteTimer = rt.coyoteTimer;
+      this.slideScratch.wasSprinting = rt.wasSprinting;
+      this.slideScratch.wasCrouching = rt.wasCrouchingInput;
+
       const next = stepHumanoidMovement(
         this.geometry,
-        [p.x, p.y, p.z],
-        [p.vx, p.vy, p.vz],
+        this.posScratch,
+        this.velScratch,
         p.is_crouching,
-        {
-          move_x: input?.move_x ?? 0,
-          move_z: input?.move_z ?? 0,
-          yaw,
-          jump: (input?.jump ?? 0) > 0.5,
-          sprint: (input?.sprint ?? 0) > 0.5,
-          crouch: rawCrouch,
-          ads: (input?.ads ?? 0) > 0.5,
-          weapon_id: p.weapon_id,
-        },
+        this.moveInputScratch,
         dt,
-        {
-          slideTimer: rt.slideTimer,
-          slideCooldown: rt.slideCooldown,
-          slideDirX: rt.slideDirX,
-          slideDirZ: rt.slideDirZ,
-          coyoteTimer: rt.coyoteTimer,
-          wasSprinting: rt.wasSprinting,
-          wasCrouching: rt.wasCrouchingInput,
-        },
+        this.slideScratch,
       );
       p.x = next.position[0];
       p.y = next.position[1];
@@ -471,7 +435,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       p.yaw = yaw;
       p.pitch = pitch;
       p.is_crouching = next.crouching;
-      p.is_ads = !next.sliding && (input?.ads ?? 0) > 0.5 && !((input?.sprint ?? 0) > 0.5);
+      p.is_ads = !next.sliding && this.moveInputScratch.ads && !this.moveInputScratch.sprint;
       rt.slideTimer = next.slideTimer;
       rt.slideCooldown = next.slideCooldown;
       rt.slideDirX = next.slideDirX;
@@ -512,16 +476,23 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const weapon = getWeapon(p.weapon_id);
     const now = Date.now();
     if (!weapon || now < rt.reloadUntil || p.ammo <= 0) return;
-    const minIntervalMs = (60000 / weapon.rpm) * 0.92; // 8% jitter slack
-    if (now - rt.lastShotAt < minIntervalMs) return;
+    if (now - rt.lastShotAt < (60000 / weapon.rpm) * 0.92) return;
 
     const eyeY = rt.isSliding ? 0.72 : (p.is_crouching ? 0.96 : 1.62);
     const serverEye: Vec3 = [p.x, p.y + eyeY, p.z];
     let origin = serverEye;
     if (Array.isArray(raw?.origin) && raw.origin.length >= 3) {
-      const req: Vec3 = [Number(raw.origin[0]), Number(raw.origin[1]), Number(raw.origin[2])];
-      if (req.every(Number.isFinite) && Math.hypot(req[0] - serverEye[0], req[1] - serverEye[1], req[2] - serverEye[2]) <= 0.85) {
-        if (!this.geometry.rayBlocked(serverEye, req)) origin = req;
+      const reqX = Number(raw.origin[0]);
+      const reqY = Number(raw.origin[1]);
+      const reqZ = Number(raw.origin[2]);
+      if (Number.isFinite(reqX) && Number.isFinite(reqY) && Number.isFinite(reqZ)) {
+        const dx = reqX - serverEye[0];
+        const dy = reqY - serverEye[1];
+        const dz = reqZ - serverEye[2];
+        if (dx * dx + dy * dy + dz * dz <= 0.85 * 0.85) {
+          const candidate: Vec3 = [reqX, reqY, reqZ];
+          if (!this.geometry.rayBlocked(serverEye, candidate)) origin = candidate;
+        }
       }
     }
 
@@ -538,9 +509,12 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     rt.ammoByWeapon[p.weapon_id] = p.ammo;
     rt.lastShotAt = now;
 
-    // Lag-compensated hitscan via Colyseus RewindView
+    // Lag-compensated hitscan via RewindView
     const seen = this.rewind.lastSeenBy(client.sessionId, new RewindView());
-    let best: { target: PlayerState; along: number; zone: HitZone } | undefined;
+    let bestTarget: PlayerState | undefined;
+    let bestAlong = Infinity;
+    let bestZone: HitZone = 'torso';
+
     for (const other of this.state.players.values()) {
       if (other.username === p.username || other.is_dead) continue;
       if (this.roomMode === 'TDM' && other.team === p.team) continue;
@@ -549,71 +523,82 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       const rx = Number(seen.value(other, 'x'));
       const ry = Number(seen.value(other, 'y'));
       const rz = Number(seen.value(other, 'z'));
-      const pos: Vec3 = Number.isFinite(rx) && Number.isFinite(ry) && Number.isFinite(rz)
-        ? [rx, ry, rz]
-        : [other.x, other.y, other.z];
+      this.posScratch[0] = Number.isFinite(rx) ? rx : other.x;
+      this.posScratch[1] = Number.isFinite(ry) ? ry : other.y;
+      this.posScratch[2] = Number.isFinite(rz) ? rz : other.z;
       const rewoundCrouch = seen.value(other, 'is_crouching');
       const otherCrouching = typeof rewoundCrouch === 'boolean' ? rewoundCrouch : Boolean(other.is_crouching);
-      const hit = traceSoldierHit(origin, endpoint, pos, otherCrouching);
+      const hit = traceSoldierHit(origin, endpoint, this.posScratch, otherCrouching);
       if (!hit) continue;
       const along = hit.fraction * weapon.range;
-      if (!best || along < best.along) best = { target: other, along, zone: hit.zone };
+      if (along < bestAlong) {
+        bestTarget = other;
+        bestAlong = along;
+        bestZone = hit.zone;
+      }
     }
 
-    const wallHit = this.geometry.trace(origin, endpoint);
-    const wallAlong = wallHit ? wallHit.fraction * weapon.range : Infinity;
-    let visualEnd = wallHit ? wallHit.point : endpoint;
+    this.geometry.traceInto(origin, endpoint, this.traceScratch);
+    const wallAlong = this.traceScratch.hit ? this.traceScratch.fraction * weapon.range : Infinity;
+    let visualEnd: Vec3 = this.traceScratch.hit
+      ? [this.traceScratch.point[0], this.traceScratch.point[1], this.traceScratch.point[2]]
+      : endpoint;
 
-    if (best && best.along <= wallAlong && now >= (this.runtimeBySession.get(this.sessionByUsername.get(best.target.username) ?? '')?.protectedUntil ?? 0)) {
-      visualEnd = [origin[0] + dir[0] * best.along, origin[1] + dir[1] * best.along, origin[2] + dir[2] * best.along];
-      const dmg = computeWeaponDamage(p.weapon_id, best.along, best.zone);
-      this.applyDamage(p, best.target, dmg, best.zone, client);
+    if (bestTarget && bestAlong <= wallAlong) {
+      const targetSid = this.sessionByUsername.get(bestTarget.username);
+      const targetProtected = targetSid ? (this.runtimeBySession.get(targetSid)?.protectedUntil ?? 0) : 0;
+      if (now >= targetProtected) {
+        visualEnd = [origin[0] + dir[0] * bestAlong, origin[1] + dir[1] * bestAlong, origin[2] + dir[2] * bestAlong];
+        const dmg = computeWeaponDamage(p.weapon_id, bestAlong, bestZone);
+        this.applyDamage(p, bestTarget, dmg, bestZone, client);
+      }
     }
 
-    this.broadcast('fire', {
-      shooter: p.username,
-      origin,
-      hit: visualEnd,
-      weapon: p.weapon_id,
-      shot_id: shotId,
-    }, { except: client });
+    this.broadcast('fire', { shooter: p.username, origin, hit: visualEnd, weapon: p.weapon_id, shot_id: shotId }, { except: client });
   }
 
   private resolveBotShot(shot: BotShotEvent): void {
     const shooter = this.state.players.get(shot.shooter);
     if (!shooter || shooter.is_dead || this.state.room_state === 'finished') return;
-    const wallHit = this.geometry.trace(shot.origin, shot.endpoint);
+
+    this.geometry.traceInto(shot.origin, shot.endpoint, this.traceScratch);
     const dx = shot.endpoint[0] - shot.origin[0];
     const dy = shot.endpoint[1] - shot.origin[1];
     const dz = shot.endpoint[2] - shot.origin[2];
     const range = Math.hypot(dx, dy, dz) || 1;
-    const wallAlong = wallHit ? wallHit.fraction * range : Infinity;
+    const wallAlong = this.traceScratch.hit ? this.traceScratch.fraction * range : Infinity;
+    const hitPoint: Vec3 = this.traceScratch.hit
+      ? [this.traceScratch.point[0], this.traceScratch.point[1], this.traceScratch.point[2]]
+      : shot.endpoint;
 
-    let best: { target: PlayerState; along: number; zone: HitZone } | undefined;
+    let bestTarget: PlayerState | undefined;
+    let bestAlong = Infinity;
+    let bestZone: HitZone = 'torso';
     for (const other of this.state.players.values()) {
       if (other.username === shooter.username || other.is_dead) continue;
       if (this.roomMode === 'TDM' && other.team === shooter.team) continue;
-      const hit = traceSoldierHit(shot.origin, shot.endpoint, [other.x, other.y, other.z], other.is_crouching);
+      this.posScratch[0] = other.x;
+      this.posScratch[1] = other.y;
+      this.posScratch[2] = other.z;
+      const hit = traceSoldierHit(shot.origin, shot.endpoint, this.posScratch, other.is_crouching);
       if (!hit) continue;
       const along = hit.fraction * range;
-      if (!best || along < best.along) best = { target: other, along, zone: hit.zone };
-    }
-    if (best && best.along <= wallAlong) {
-      const targetSession = this.sessionByUsername.get(best.target.username);
-      const targetRt = targetSession ? this.runtimeBySession.get(targetSession) : undefined;
-      if (!targetRt || Date.now() >= targetRt.protectedUntil) {
-        const dmgMult = best.target.is_bot ? 0.22 : 0.38;
-        const dmg = Math.max(1, Math.round(computeWeaponDamage(shot.weapon, best.along, best.zone) * dmgMult));
-        this.applyDamage(shooter, best.target, dmg, best.zone);
+      if (along < bestAlong) {
+        bestTarget = other;
+        bestAlong = along;
+        bestZone = hit.zone;
       }
     }
-    this.broadcast('fire', {
-      shooter: shooter.username,
-      origin: shot.origin,
-      hit: wallHit ? wallHit.point : shot.endpoint,
-      weapon: shot.weapon,
-      shot_id: shot.shotId,
-    });
+    if (bestTarget && bestAlong <= wallAlong) {
+      const targetSession = this.sessionByUsername.get(bestTarget.username);
+      const targetRt = targetSession ? this.runtimeBySession.get(targetSession) : undefined;
+      if (!targetRt || Date.now() >= targetRt.protectedUntil) {
+        const dmgMult = bestTarget.is_bot ? 0.22 : 0.38;
+        const dmg = Math.max(1, Math.round(computeWeaponDamage(shot.weapon, bestAlong, bestZone) * dmgMult));
+        this.applyDamage(shooter, bestTarget, dmg, bestZone);
+      }
+    }
+    this.broadcast('fire', { shooter: shooter.username, origin: shot.origin, hit: hitPoint, weapon: shot.weapon, shot_id: shot.shotId });
   }
 
   private applyDamage(
@@ -633,56 +618,56 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     target.health = Math.max(0, target.health - remaining);
 
     const targetSession = this.sessionByUsername.get(target.username);
-    const targetClient = targetSession ? this.clients.find((c) => c.sessionId === targetSession) : undefined;
+    const targetClient = targetSession ? this.clientBySession.get(targetSession) : undefined;
     targetClient?.send('damaged', { amount: rawDamage, zone, attacker: attacker?.username ?? 'STORM' });
     attackerClient?.send('hit_confirmed', { target: target.username, damage: rawDamage, zone });
 
-    if (target.health <= 0) {
-      target.is_dead = true;
-      target.deaths++;
-      target.animation = 'death';
-      if (this.roomMode === 'BR') {
-        target.alive_rank = this.countAlive() + 1;
+    if (target.health > 0) return;
+
+    target.is_dead = true;
+    target.deaths++;
+    target.animation = 'death';
+    if (this.roomMode === 'BR') target.alive_rank = this.countAlive() + 1;
+
+    if (target.is_bot) {
+      this.botDirector.markDead(target.username, Date.now());
+    } else if (targetSession) {
+      const rt = this.runtimeBySession.get(targetSession);
+      if (rt) {
+        rt.spawnAt = Date.now() + 3000;
+        rt.reloadToken++;
+        rt.reloadTimer?.clear();
+        rt.reloadUntil = 0;
+        rt.slideTimer = 0;
+        rt.isSliding = false;
+        rt.coyoteTimer = 0;
       }
-      if (target.is_bot) {
-        this.botDirector.markDead(target.username, Date.now());
-      } else if (targetSession) {
-        const rt = this.runtimeBySession.get(targetSession);
-        if (rt) {
-          rt.spawnAt = Date.now() + 3000;
-          rt.reloadToken++;
-          rt.reloadTimer?.clear();
-          rt.reloadUntil = 0;
-          rt.slideTimer = 0;
-          rt.isSliding = false;
-          rt.coyoteTimer = 0;
-        }
-      }
-      if (attacker && attacker.username !== target.username) {
-        attacker.kills++;
-        attackerClient?.send('kill_confirmed', { victim: target.username });
-        this.broadcast('elimination', {
-          killer: attacker.username,
-          victim: target.username,
-          weapon: attacker.weapon_id,
-          headshot: zone === 'head',
-        });
-        if (this.roomMode === 'TDM') {
-          if (attacker.team === 'A') this.state.score_a++;
-          else if (attacker.team === 'B') this.state.score_b++;
-          if (this.state.score_a >= 40 || this.state.score_b >= 40) {
-            this.state.winner = this.state.score_a >= 40 ? 'TEAM A' : 'TEAM B';
-            this.state.room_state = 'finished';
-          }
-        } else if (this.roomMode === 'FFA' && attacker.kills >= 20) {
-          this.state.winner = attacker.username;
+    }
+
+    if (attacker && attacker.username !== target.username) {
+      attacker.kills++;
+      attackerClient?.send('kill_confirmed', { victim: target.username });
+      this.broadcast('elimination', {
+        killer: attacker.username,
+        victim: target.username,
+        weapon: attacker.weapon_id,
+        headshot: zone === 'head',
+      });
+      if (this.roomMode === 'TDM') {
+        if (attacker.team === 'A') this.state.score_a++;
+        else if (attacker.team === 'B') this.state.score_b++;
+        if (this.state.score_a >= 40 || this.state.score_b >= 40) {
+          this.state.winner = this.state.score_a >= 40 ? 'TEAM A' : 'TEAM B';
           this.state.room_state = 'finished';
         }
-      } else {
-        this.broadcast('elimination', { killer: 'STORM', victim: target.username, weapon: 'zone', headshot: false });
+      } else if (this.roomMode === 'FFA' && attacker.kills >= 20) {
+        this.state.winner = attacker.username;
+        this.state.room_state = 'finished';
       }
-      this.checkBattleRoyaleWin();
+    } else {
+      this.broadcast('elimination', { killer: 'STORM', victim: target.username, weapon: 'zone', headshot: false });
     }
+    this.checkBattleRoyaleWin();
   }
 
   private handleReload(client: Client): void {
@@ -697,8 +682,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     rt.reloadTimer = this.clock.setTimeout(() => {
       if (rt.reloadToken !== token || p.is_dead || p.weapon_id !== reloadingWeapon) return;
       rt.reloadUntil = 0;
-      const needed = weapon.magazine - p.ammo;
-      const take = Math.min(needed, p.reserve_ammo);
+      const take = Math.min(weapon.magazine - p.ammo, p.reserve_ammo);
       p.ammo += take;
       p.reserve_ammo -= take;
       rt.ammoByWeapon[reloadingWeapon] = p.ammo;
@@ -757,7 +741,9 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
 
   private stepGrenades(dt: number): void {
     const explosions = this.grenadeSim.step(dt);
-    for (const g of this.grenadeSim.grenades) {
+    const activeGrenades = this.grenadeSim.grenades;
+    for (let i = 0; i < activeGrenades.length; i++) {
+      const g = activeGrenades[i];
       const state = this.state.grenade_projectiles.get(String(g.id));
       if (state) {
         state.x = g.position[0];
@@ -768,7 +754,8 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
         state.vz = g.velocity[2];
       }
     }
-    for (const exp of explosions) {
+    for (let i = 0; i < explosions.length; i++) {
+      const exp = explosions[i];
       const state = this.state.grenade_projectiles.get(String(exp.id));
       if (state) {
         state.active = 0;
@@ -777,7 +764,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       this.broadcast('explosion', { id: exp.id, pos: exp.position, kind: exp.kind });
       const owner = this.state.players.get(exp.owner);
       const ownerSession = owner ? this.sessionByUsername.get(owner.username) : undefined;
-      const ownerClient = ownerSession ? this.clients.find((c) => c.sessionId === ownerSession) : undefined;
+      const ownerClient = ownerSession ? this.clientBySession.get(ownerSession) : undefined;
       for (const target of this.state.players.values()) {
         if (target.is_dead) continue;
         if (owner && target.username !== owner.username && this.roomMode === 'TDM' && target.team === owner.team) continue;
@@ -790,94 +777,34 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   private handlePickupLoot(client: Client, raw: any): void {
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
-    const lootId = String(raw?.id ?? '');
-    const loot = this.state.loot.get(lootId);
-    if (!rt || !p || p.is_dead || !loot || !loot.active) return;
-
-    // Anti-cheat: enforce proximity and unobstructed pickup
-    const dist = Math.hypot(loot.x - p.x, loot.y - (p.y + 0.9), loot.z - p.z);
-    if (dist > 3.2) return;
-    if (this.geometry.rayBlocked([p.x, p.y + 0.9, p.z], [loot.x, loot.y + 0.1, loot.z])) return;
-
-    loot.active = false;
-    if (loot.kind === 'medkit') {
-      p.health = Math.min(100, p.health + loot.amount);
-    } else if (loot.kind === 'armor') {
-      p.armor = Math.min(100, p.armor + loot.amount);
-    } else if (loot.kind === 'ammo') {
-      p.reserve_ammo += loot.amount;
-      rt.reserveByWeapon[p.weapon_id] = p.reserve_ammo;
-    } else if (loot.kind === 'grenade') {
-      p.grenades = Math.min(4, p.grenades + loot.amount);
-    } else if (loot.kind === 'weapon') {
-      const w = getWeapon(loot.item_id);
-      if (w) {
-        p.primary_weapon = w.id;
-        p.weapon_id = w.id;
-        p.ammo = w.magazine;
-        p.reserve_ammo = w.reserveMax;
-        rt.ammoByWeapon[w.id] = w.magazine;
-        rt.reserveByWeapon[w.id] = w.reserveMax;
-      }
+    if (!rt || !p) return;
+    const loot = tryPickupLoot(this.geometry, this.state, p, rt, String(raw?.id ?? ''));
+    if (loot) {
+      client.send('loot_picked', { id: loot.id, kind: loot.kind, item_id: loot.item_id });
     }
-    client.send('loot_picked', { id: loot.id, kind: loot.kind, item_id: loot.item_id });
   }
 
   private stepBattleRoyaleZone(dt: number): void {
-    if (this.state.room_state !== 'active') return;
-    const phaseIdx = Math.min(this.state.zone_phase, BR_ZONE_PHASES.length - 1);
-    const cfg = BR_ZONE_PHASES[phaseIdx];
-    this.zonePhaseElapsed += dt;
-
-    if (!this.zoneShrinking) {
-      if (this.zonePhaseElapsed >= cfg.waitS) {
-        this.zoneShrinking = true;
-        this.zonePhaseElapsed = 0;
-        this.zoneStartX = this.state.zone_x;
-        this.zoneStartZ = this.state.zone_z;
-        this.zoneStartRadius = this.state.zone_radius;
-      }
-    } else {
-      const t = Math.min(1, this.zonePhaseElapsed / cfg.shrinkS);
-      this.state.zone_x = this.zoneStartX + (this.state.target_zone_x - this.zoneStartX) * t;
-      this.state.zone_z = this.zoneStartZ + (this.state.target_zone_z - this.zoneStartZ) * t;
-      this.state.zone_radius = this.zoneStartRadius + (this.state.target_zone_radius - this.zoneStartRadius) * t;
-      if (t >= 1) {
-        this.zoneShrinking = false;
-        this.zonePhaseElapsed = 0;
-        if (this.state.zone_phase < BR_ZONE_PHASES.length - 1) {
-          this.state.zone_phase++;
-          const nextCfg = BR_ZONE_PHASES[this.state.zone_phase];
-          this.state.target_zone_radius = Math.max(4, this.mapRadius * nextCfg.targetFraction);
-          this.state.zone_damage = nextCfg.dps;
-        }
-      }
-    }
-
-    for (const p of this.state.players.values()) {
-      if (p.is_dead) continue;
-      const dist = Math.hypot(p.x - this.state.zone_x, p.z - this.state.zone_z);
-      if (dist > this.state.zone_radius) {
-        if (!p.is_bot) {
-          const sid = this.sessionByUsername.get(p.username);
-          const rt = sid ? this.runtimeBySession.get(sid) : undefined;
-          if (!rt) continue;
-          rt.zoneTickAccum += dt;
-          if (rt.zoneTickAccum >= 1.0) {
-            rt.zoneTickAccum -= 1.0;
-            this.applyDamage(undefined, p, this.state.zone_damage, 'zone');
-          }
+    stepBrZone(
+      this.state,
+      this.brZone,
+      dt,
+      (player) => {
+        if (player.is_bot) return this.botZoneAccum.get(player.username) ?? 0;
+        const sid = this.sessionByUsername.get(player.username);
+        return sid ? (this.runtimeBySession.get(sid)?.zoneTickAccum ?? 0) : 0;
+      },
+      (player, nextAccum) => {
+        if (player.is_bot) {
+          this.botZoneAccum.set(player.username, nextAccum);
         } else {
-          const acc = (this.botZoneAccum.get(p.username) ?? 0) + dt;
-          if (acc >= 1.0) {
-            this.botZoneAccum.set(p.username, acc - 1.0);
-            this.applyDamage(undefined, p, this.state.zone_damage, 'zone');
-          } else {
-            this.botZoneAccum.set(p.username, acc);
-          }
+          const sid = this.sessionByUsername.get(player.username);
+          const rt = sid ? this.runtimeBySession.get(sid) : undefined;
+          if (rt) rt.zoneTickAccum = nextAccum;
         }
-      }
-    }
+      },
+      (player, dmg) => this.applyDamage(undefined, player, dmg, 'zone'),
+    );
   }
 
   private handleRespawn(client: Client): void {
@@ -932,15 +859,15 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       this.roomMode,
       Date.now(),
     );
-    for (const name of removed) {
-      this.state.players.delete(name);
-      this.botZoneAccum.delete(name);
+    for (let i = 0; i < removed.length; i++) {
+      this.state.players.delete(removed[i]);
+      this.botZoneAccum.delete(removed[i]);
     }
-    for (const b of joined) {
+    for (let i = 0; i < joined.length; i++) {
       const bot = new PlayerState();
-      Object.assign(bot, b);
+      Object.assign(bot, joined[i]);
       this.state.players.set(bot.username, bot);
-      for (const client of this.clients) client.view?.add(bot);
+      for (let j = 0; j < this.clients.length; j++) this.clients[j].view?.add(bot);
     }
   }
 
@@ -955,25 +882,30 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   }
 
   private checkBattleRoyaleWin(): void {
-    if (this.roomMode !== 'BR' || this.state.room_state !== 'active') return;
-    if (this.state.players.size < 2) return;
-    const alive: PlayerState[] = [];
-    for (const p of this.state.players.values()) if (!p.is_dead) alive.push(p);
-    if (alive.length <= 1) {
-      this.state.winner = alive[0]?.username ?? 'DRAW';
-      if (alive[0]) alive[0].alive_rank = 1;
-      this.state.room_state = 'finished';
-      void this.lock();
-      this.updateRoomListing();
+    if (this.roomMode !== 'BR' || this.state.room_state !== 'active' || this.state.players.size < 2) return;
+    let aliveCount = 0;
+    let soleSurvivor: PlayerState | undefined;
+    for (const p of this.state.players.values()) {
+      if (!p.is_dead) {
+        aliveCount++;
+        soleSurvivor = p;
+        if (aliveCount > 1) return;
+      }
     }
+    this.state.winner = soleSurvivor?.username ?? 'DRAW';
+    if (soleSurvivor) soleSurvivor.alive_rank = 1;
+    this.state.room_state = 'finished';
+    void this.lock();
+    this.updateRoomListing();
   }
 
   private updateRoomListing(): void {
     let bots = 0;
     for (const p of this.state.players.values()) if (p.is_bot) bots++;
+    const display = this.roomDisplayName || `${this.geometry.name.toUpperCase()} (${this.roomMode})`;
     warbotsActiveRooms.set(this.roomId, {
       id: this.roomId,
-      name: this.roomDisplayName || `${this.geometry.name.toUpperCase()} (${this.roomMode})`,
+      name: display,
       map: this.geometry.name,
       mode: this.roomMode,
       clients: this.clients.length,
@@ -983,7 +915,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     void this.setMetadata({
       game: 'warbots',
       room: this.roomKey,
-      name: this.roomDisplayName || `${this.geometry.name.toUpperCase()} (${this.roomMode})`,
+      name: display,
       map: this.geometry.name,
       mode: this.roomMode,
       botCount: bots,

@@ -1,5 +1,6 @@
 import { query } from '@colyseus/core/MatchMaker';
 import { WARBOTS_MAPS } from '../world-geometry.js';
+import { sortDirectoryEntries, sumOnlinePlayers } from '../shared/room-directory-helpers.js';
 
 export const WARBOTS_MAP_NAMES: Record<string, string> = {
   industrial: 'Industrial Zone',
@@ -43,7 +44,9 @@ export async function listLiveWarBotsRooms(): Promise<LiveWarBotsRoom[]> {
     .map((room) => ({
       id: room.roomId,
       room: String(room.metadata?.room ?? room.roomId),
-      name: String(room.metadata?.name ?? `${WARBOTS_MAP_NAMES[String(room.metadata?.map)] ?? room.metadata?.map} ${room.metadata?.mode ?? 'BR'}`),
+      name: String(
+        room.metadata?.name ?? `${WARBOTS_MAP_NAMES[String(room.metadata?.map)] ?? room.metadata?.map} ${room.metadata?.mode ?? 'BR'}`,
+      ),
       map: String(room.metadata?.map ?? 'industrial'),
       mode: String(room.metadata?.mode ?? 'BR'),
       game: 'warbots' as const,
@@ -54,12 +57,18 @@ export async function listLiveWarBotsRooms(): Promise<LiveWarBotsRoom[]> {
     }));
 }
 
-export function buildWarBotsRoomDirectory(live: LiveWarBotsRoom[]): { game: 'warbots'; online_players: number; rooms: WarBotsRoomDirectoryEntry[] } {
+export function buildWarBotsRoomDirectory(
+  live: LiveWarBotsRoom[],
+): { game: 'warbots'; online_players: number; rooms: WarBotsRoomDirectoryEntry[] } {
   const activeLive = live.filter((r) => r.roomState !== 'finished');
+  const byRoomId = new Map(activeLive.map((item) => [item.room, item]));
+  const defaultIds = new Set<string>();
+
   const defaults: WarBotsRoomDirectoryEntry[] = WARBOTS_MAPS.map((map) => {
     const mode = map === 'arena' ? 'TDM' : map === 'canyon' ? 'FFA' : 'BR';
     const id = `${mode.toLowerCase()}-${map}`;
-    const room = activeLive.find((item) => item.room === id);
+    defaultIds.add(id);
+    const room = byRoomId.get(id);
     return {
       id,
       name: room?.name ?? `${WARBOTS_MAP_NAMES[map] ?? map} (${mode})`,
@@ -75,7 +84,6 @@ export function buildWarBotsRoomDirectory(live: LiveWarBotsRoom[]): { game: 'war
     };
   });
 
-  const defaultIds = new Set(defaults.map((d) => d.id));
   const custom: WarBotsRoomDirectoryEntry[] = activeLive
     .filter((room) => !defaultIds.has(room.room))
     .map((room) => ({
@@ -92,10 +100,9 @@ export function buildWarBotsRoomDirectory(live: LiveWarBotsRoom[]): { game: 'war
       isDefault: false,
     }));
 
-  const rooms = [...defaults, ...custom].sort((a, b) => b.playerCount - a.playerCount || a.name.localeCompare(b.name));
   return {
     game: 'warbots',
-    online_players: activeLive.reduce((sum, room) => sum + room.clients, 0),
-    rooms,
+    online_players: sumOnlinePlayers(activeLive),
+    rooms: sortDirectoryEntries([...defaults, ...custom]),
   };
 }

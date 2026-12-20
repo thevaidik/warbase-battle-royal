@@ -1,4 +1,4 @@
-import { stepHumanoidMovement } from './humanoid-movement.js';
+import { stepHumanoidMovement, type HumanoidMoveInput } from './humanoid-movement.js';
 import type { Vec3, WorldGeometry } from '../world-geometry.js';
 import { getWeapon } from './weapons.js';
 
@@ -41,6 +41,7 @@ interface BotBrainState {
   patrolTarget: Vec3;
   repathAt: number;
   nextFireAt: number;
+  scanNextAt: number;
   burstLeft: number;
   lastTarget: string;
   acquiredAt: number;
@@ -53,29 +54,69 @@ interface BotBrainState {
 }
 
 const BOT_CALLSIGNS = [
-  '[BOT] Viper', '[BOT] Ghost', '[BOT] Nomad', '[BOT] Titan',
-  '[BOT] Kestrel', '[BOT] Spectre', '[BOT] Atlas', '[BOT] Valkyrie',
-  '[BOT] Striker', '[BOT] Apex', '[BOT] Razor', '[BOT] Echo',
+  '[BOT] Viper',
+  '[BOT] Ghost',
+  '[BOT] Nomad',
+  '[BOT] Titan',
+  '[BOT] Kestrel',
+  '[BOT] Spectre',
+  '[BOT] Atlas',
+  '[BOT] Valkyrie',
+  '[BOT] Striker',
+  '[BOT] Apex',
+  '[BOT] Razor',
+  '[BOT] Echo',
 ];
+
+const MAX_VISION_RANGE = 55;
+const MAX_VISION_RANGE_SQ = MAX_VISION_RANGE * MAX_VISION_RANGE;
+const LOS_SCAN_INTERVAL_MS = 120;
+
+const CLIP_TO_CODE: Record<string, number> = {
+  idle: 0,
+  run: 1,
+  sprint: 2,
+  firing: 3,
+  firing_walk: 4,
+  strafe_left: 6,
+  strafe_right: 7,
+  walk_back: 8,
+};
 
 export class HumanoidBotDirector {
   private readonly brains = new Map<string, BotBrainState>();
   private readonly botNames: string[] = [];
   private serial = 0;
 
+  // Reusable per-director scratch buffers (zero heap allocation inside step loop)
+  private readonly eyeScratch: [number, number, number] = [0, 0, 0];
+  private readonly otherEyeScratch: [number, number, number] = [0, 0, 0];
+  private readonly posScratch: [number, number, number] = [0, 0, 0];
+  private readonly velScratch: [number, number, number] = [0, 0, 0];
+  private readonly moveInputScratch: HumanoidMoveInput = {
+    move_x: 0,
+    move_z: 0,
+    yaw: 0,
+    jump: false,
+    sprint: false,
+    crouch: false,
+    ads: false,
+    weapon_id: 'ak47',
+  };
+
   constructor(private readonly geometry: WorldGeometry, private readonly targetCount = 6) {}
 
-  syncRoster(
-    players: Map<string, BotActor>,
-    mode: string,
-    now: number,
-  ): { joined: BotActor[]; removed: string[] } {
-    const humans = [...players.values()].filter((p) => !p.is_bot);
-    const desiredBots = mode === 'BR'
-      ? Math.max(0, this.targetCount - humans.length)
-      : humans.length > 0
-        ? Math.max(0, Math.min(this.targetCount, this.targetCount - humans.length))
-        : 0;
+  syncRoster(players: Map<string, BotActor>, mode: string, now: number): { joined: BotActor[]; removed: string[] } {
+    let humanCount = 0;
+    for (const p of players.values()) {
+      if (!p.is_bot) humanCount++;
+    }
+    const desiredBots =
+      mode === 'BR'
+        ? Math.max(0, this.targetCount - humanCount)
+        : humanCount > 0
+          ? Math.max(0, Math.min(this.targetCount, this.targetCount - humanCount))
+          : 0;
 
     const removed: string[] = [];
     while (this.botNames.length > desiredBots) {
@@ -120,9 +161,10 @@ export class HumanoidBotDirector {
       };
       this.botNames.push(username);
       this.brains.set(username, {
-        patrolTarget: this.pickWaypoint(spawn),
+        patrolTarget: this.pickWaypoint(spawn[0], spawn[2]),
         repathAt: now + 3000,
         nextFireAt: now + 1200 + Math.random() * 800,
+        scanNextAt: 0,
         burstLeft: 3,
         lastTarget: '',
         acquiredAt: 0,
@@ -153,7 +195,11 @@ export class HumanoidBotDirector {
     now: number,
     onShot: (shot: BotShotEvent) => void,
   ): void {
-    for (const name of this.botNames) {
+    const safeRadius = Math.max(6, zoneRadius - 4);
+    const safeRadiusSq = safeRadius * safeRadius;
+
+    for (let i = 0; i < this.botNames.length; i++) {
+      const name = this.botNames[i];
       const bot = players.get(name);
       const brain = this.brains.get(name);
       if (!bot || !brain) continue;
@@ -176,23 +222,15 @@ export class HumanoidBotDirector {
         continue;
       }
 
-      const eye: Vec3 = [bot.x, bot.y + 1.55, bot.z];
-      let target: BotActor | undefined;
-      let targetDist = 55;
-      for (const other of players.values()) {
-        if (other.username === bot.username || other.is_dead) continue;
-        if (mode === 'TDM' && other.team === bot.team) continue;
-        const d = Math.hypot(other.x - bot.x, other.y - bot.y, other.z - bot.z);
-        if (d > targetDist) continue;
-        const otherEye: Vec3 = [other.x, other.y + (other.is_crouching ? 0.95 : 1.5), other.z];
-        if (!this.geometry.rayBlocked(eye, otherEye)) {
-          targetDist = d;
-          target = other;
-        }
-      }
+      const eye = this.eyeScratch;
+      eye[0] = bot.x;
+      eye[1] = bot.y + 1.55;
+      eye[2] = bot.z;
 
-      const distToZoneCenter = Math.hypot(bot.x - zoneCenter[0], bot.z - zoneCenter[1]);
-      const outsideSafeZone = mode === 'BR' && distToZoneCenter > Math.max(6, zoneRadius - 4);
+      const target = this.selectVisibleTarget(bot, brain, players, mode, eye, now);
+      const zDx = bot.x - zoneCenter[0];
+      const zDz = bot.z - zoneCenter[1];
+      const outsideSafeZone = mode === 'BR' && zDx * zDx + zDz * zDz > safeRadiusSq;
 
       if (now >= brain.strafeFlipAt) {
         brain.strafeSign *= -1;
@@ -205,24 +243,26 @@ export class HumanoidBotDirector {
       let firing = false;
 
       if (outsideSafeZone) {
-        const toCenterX = zoneCenter[0] - bot.x;
-        const toCenterZ = zoneCenter[1] - bot.z;
-        bot.yaw = Math.atan2(toCenterX, toCenterZ);
+        bot.yaw = Math.atan2(zoneCenter[0] - bot.x, zoneCenter[1] - bot.z);
         bot.pitch = 0;
         moveZ = 1;
         sprint = true;
       } else if (target) {
+        const dx = target.x - bot.x;
+        const dy = target.y + (target.is_crouching ? 0.95 : 1.45) - eye[1];
+        const dz = target.z - bot.z;
+        const horizDist = Math.hypot(dx, dz);
+        const targetDist = Math.hypot(horizDist, dy);
+
         if (brain.lastTarget !== target.username) {
           brain.lastTarget = target.username;
           brain.acquiredAt = now;
           brain.burstLeft = 2 + Math.floor(Math.random() * 3);
           brain.nextFireAt = Math.max(brain.nextFireAt, now + 650 + Math.random() * 450);
         }
-        const dx = target.x - bot.x;
-        const dy = (target.y + (target.is_crouching ? 0.95 : 1.45)) - eye[1];
-        const dz = target.z - bot.z;
+
         bot.yaw = Math.atan2(dx, dz);
-        bot.pitch = Math.atan2(dy, Math.hypot(dx, dz));
+        bot.pitch = Math.atan2(dy, horizDist);
         if (targetDist > 16) moveZ = 0.85;
         else if (targetDist < 7) moveZ = -0.6;
         moveX = brain.strafeSign * 0.7;
@@ -238,21 +278,21 @@ export class HumanoidBotDirector {
             firing = true;
             brain.shotId++;
             const spread = 0.088;
-            const dirLen = Math.hypot(dx, dy, dz) || 1;
+            const dirLen = targetDist || 1;
             const dirX = dx / dirLen + (Math.random() - 0.5) * spread;
             const dirY = dy / dirLen + (Math.random() - 0.5) * spread;
             const dirZ = dz / dirLen + (Math.random() - 0.5) * spread;
-            const norm = Math.hypot(dirX, dirY, dirZ) || 1;
+            const invNorm = 1 / (Math.hypot(dirX, dirY, dirZ) || 1);
             const range = weapon.range;
             onShot({
               shooter: bot.username,
               target: target.username,
               weapon: bot.weapon_id,
-              origin: eye,
+              origin: [eye[0], eye[1], eye[2]],
               endpoint: [
-                eye[0] + (dirX / norm) * range,
-                eye[1] + (dirY / norm) * range,
-                eye[2] + (dirZ / norm) * range,
+                eye[0] + dirX * invNorm * range,
+                eye[1] + dirY * invNorm * range,
+                eye[2] + dirZ * invNorm * range,
               ],
               shotId: brain.shotId,
             });
@@ -267,35 +307,38 @@ export class HumanoidBotDirector {
         }
       } else {
         brain.lastTarget = '';
-        const distToPatrol = Math.hypot(brain.patrolTarget[0] - bot.x, brain.patrolTarget[2] - bot.z);
-        if (distToPatrol < 2.2 || now >= brain.repathAt) {
-          brain.patrolTarget = this.pickWaypoint([bot.x, bot.y, bot.z]);
+        const px = brain.patrolTarget[0] - bot.x;
+        const pz = brain.patrolTarget[2] - bot.z;
+        if (px * px + pz * pz < 4.84 || now >= brain.repathAt) {
+          brain.patrolTarget = this.pickWaypoint(bot.x, bot.z);
           brain.repathAt = now + 4000 + Math.random() * 3000;
         }
-        const dx = brain.patrolTarget[0] - bot.x;
-        const dz = brain.patrolTarget[2] - bot.z;
-        bot.yaw = Math.atan2(dx, dz);
+        bot.yaw = Math.atan2(brain.patrolTarget[0] - bot.x, brain.patrolTarget[2] - bot.z);
         bot.pitch = 0;
         moveZ = 1;
       }
 
       const prevX = bot.x;
       const prevZ = bot.z;
+      this.posScratch[0] = bot.x;
+      this.posScratch[1] = bot.y;
+      this.posScratch[2] = bot.z;
+      this.velScratch[0] = bot.vx;
+      this.velScratch[1] = bot.vy;
+      this.velScratch[2] = bot.vz;
+      this.moveInputScratch.move_x = moveX;
+      this.moveInputScratch.move_z = moveZ;
+      this.moveInputScratch.yaw = bot.yaw;
+      this.moveInputScratch.sprint = sprint;
+      this.moveInputScratch.ads = Boolean(target);
+      this.moveInputScratch.weapon_id = bot.weapon_id;
+
       const next = stepHumanoidMovement(
         this.geometry,
-        [bot.x, bot.y, bot.z],
-        [bot.vx, bot.vy, bot.vz],
+        this.posScratch,
+        this.velScratch,
         bot.is_crouching,
-        {
-          move_x: moveX,
-          move_z: moveZ,
-          yaw: bot.yaw,
-          jump: false,
-          sprint,
-          crouch: false,
-          ads: Boolean(target),
-          weapon_id: bot.weapon_id,
-        },
+        this.moveInputScratch,
         dt,
       );
       bot.x = next.position[0];
@@ -305,45 +348,96 @@ export class HumanoidBotDirector {
       bot.vy = next.velocity[1];
       bot.vz = next.velocity[2];
 
-      const moved = Math.hypot(bot.x - prevX, bot.z - prevZ) > 0.015;
+      const mdx = bot.x - prevX;
+      const mdz = bot.z - prevZ;
+      const moved = mdx * mdx + mdz * mdz > 0.015 * 0.015;
       if (!moved) {
         brain.strafeSign *= -1;
         brain.strafeFlipAt = now + 900;
         if (!target && now > brain.repathAt - 2500) {
-          brain.patrolTarget = this.pickWaypoint([bot.x, bot.y, bot.z]);
+          brain.patrolTarget = this.pickWaypoint(bot.x, bot.z);
           brain.repathAt = now + 3500;
         }
       }
 
-      let clip: string;
-      if (firing) clip = moved ? 'firing_walk' : 'firing';
-      else if (sprint) clip = 'sprint';
-      else if (moved && Math.abs(moveX) > Math.abs(moveZ) * 0.72) clip = moveX < 0 ? 'strafe_left' : 'strafe_right';
-      else if (moved && moveZ < -0.25) clip = 'walk_back';
-      else if (moved) clip = 'run';
-      else clip = 'idle';
+      const clip = firing
+        ? (moved ? 'firing_walk' : 'firing')
+        : sprint
+          ? 'sprint'
+          : moved && Math.abs(moveX) > Math.abs(moveZ) * 0.72
+            ? (moveX < 0 ? 'strafe_left' : 'strafe_right')
+            : moved && moveZ < -0.25
+              ? 'walk_back'
+              : moved
+                ? 'run'
+                : 'idle';
+
       if (brain.currentClip !== clip) {
         brain.currentClip = clip;
         brain.clipStartedAt = now;
       }
       bot.animation = clip;
-      bot.animation_code =
-        clip === 'idle' ? 0 :
-        clip === 'run' ? 1 :
-        clip === 'sprint' ? 2 :
-        clip === 'firing' ? 3 :
-        clip === 'firing_walk' ? 4 :
-        clip === 'strafe_left' ? 6 :
-        clip === 'strafe_right' ? 7 :
-        clip === 'walk_back' ? 8 : 0;
+      bot.animation_code = CLIP_TO_CODE[clip] ?? 0;
       bot.animation_time = clip === 'idle' ? 0 : (now - brain.clipStartedAt) / 1000;
     }
   }
 
-  private pickWaypoint(near: Vec3): Vec3 {
+  private selectVisibleTarget(
+    bot: BotActor,
+    brain: BotBrainState,
+    players: Map<string, BotActor>,
+    mode: string,
+    eye: readonly [number, number, number],
+    now: number,
+  ): BotActor | undefined {
+    const otherEye = this.otherEyeScratch;
+
+    // Fast path: reuse cached live target between scan intervals if still in range + LOS
+    if (now < brain.scanNextAt) {
+      if (!brain.lastTarget) return undefined;
+      const cached = players.get(brain.lastTarget);
+      if (cached && !cached.is_dead && !(mode === 'TDM' && cached.team === bot.team)) {
+        const dx = cached.x - bot.x;
+        const dy = cached.y - bot.y;
+        const dz = cached.z - bot.z;
+        if (dx * dx + dy * dy + dz * dz <= MAX_VISION_RANGE_SQ) {
+          otherEye[0] = cached.x;
+          otherEye[1] = cached.y + (cached.is_crouching ? 0.95 : 1.5);
+          otherEye[2] = cached.z;
+          if (!this.geometry.rayBlocked(eye, otherEye)) return cached;
+        }
+      }
+    }
+
+    brain.scanNextAt = now + LOS_SCAN_INTERVAL_MS;
+    let target: BotActor | undefined;
+    let bestDistSq = MAX_VISION_RANGE_SQ;
+
+    for (const other of players.values()) {
+      if (other.username === bot.username || other.is_dead) continue;
+      if (mode === 'TDM' && other.team === bot.team) continue;
+      const dx = other.x - bot.x;
+      const dy = other.y - bot.y;
+      const dz = other.z - bot.z;
+      const distSq = dx * dx + dy * dy + dz * dz;
+      if (distSq > bestDistSq) continue;
+      otherEye[0] = other.x;
+      otherEye[1] = other.y + (other.is_crouching ? 0.95 : 1.5);
+      otherEye[2] = other.z;
+      if (!this.geometry.rayBlocked(eye, otherEye)) {
+        bestDistSq = distSq;
+        target = other;
+      }
+    }
+    return target;
+  }
+
+  private pickWaypoint(nearX: number, nearZ: number): Vec3 {
     const spawns = this.geometry.spawns;
     const candidate = spawns[Math.floor(Math.random() * spawns.length)];
-    if (Math.hypot(candidate[0] - near[0], candidate[2] - near[2]) > 4) return candidate;
+    const dx = candidate[0] - nearX;
+    const dz = candidate[2] - nearZ;
+    if (dx * dx + dz * dz > 16) return candidate;
     return spawns[(Math.floor(Math.random() * spawns.length) + 1) % spawns.length];
   }
 }
