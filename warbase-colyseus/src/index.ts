@@ -174,6 +174,7 @@ gameServer
       { game: 'warbots', room: 'br-industrial', name: 'Industrial Zone (BR)', map: 'industrial', mode: 'BR', bots: 6 },
       { game: 'warbots', room: 'tdm-arena', name: 'Arena (TDM)', map: 'arena', mode: 'TDM', bots: 6 },
       { game: 'warbots', room: 'ffa-canyon', name: "Devil's Canyon (FFA)", map: 'canyon', mode: 'FFA', bots: 6 },
+      { game: 'warbots', room: 'conquest-military_base', name: 'Military Base (CONQUEST)', map: 'military_base', mode: 'CONQUEST', bots: 6 },
     ];
     for (const seed of seedWarBotsRooms) {
       try {

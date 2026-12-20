@@ -7,9 +7,11 @@ import {
   WarBotsBattleState as BattleState,
   WARBOTS_PROTOCOL_VERSION as GAME_PROTOCOL_VERSION,
   PRIVATE_VIEW_TAG,
+  WarBotsObjectiveState as ObjectiveState,
   WarBotsPlayerState as PlayerState,
   WarBotsProjectileState as ProjectileState,
 } from './schema.js';
+import { awardConquestKill, createConquestState, stepConquest, type ConquestState } from '../conquest-simulation.js';
 import { createTraceOutput, loadWorldGeometry, WARBOTS_MAPS, type TraceOutput, type Vec3, type WorldGeometry } from '../world-geometry.js';
 import { traceSoldierHit, type HitZone } from './soldier-hitboxes.js';
 import { stepHumanoidMovement, type HumanoidMoveInput } from './humanoid-movement.js';
@@ -21,6 +23,7 @@ import { getConfiguredBattleAdmission } from '../admission.js';
 import { CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS, normalizeChatChannel, pushChatHistory, sanitizeChatText, visibleChatHistoryForPlayer, type ChatMessageEntry } from '../chat.js';
 import { initBrZoneState, stepBrZone, type BrZoneControllerState } from './br-zone.js';
 import { spawnInitialBrLoot, tryPickupLoot } from './loot.js';
+import { invalidateDirectoryCache } from '../game-registry.js';
 
 class WarBotsMoveInput extends Schema {
   move_x = 0;
@@ -47,7 +50,7 @@ export const MAX_PENDING_MOVEMENT_INPUTS = 10;
 const MAX_JITTER_CATCHUP_TICKS = 6;
 const EMPTY_INPUT_JITTER_GRACE_TICKS = 8;
 
-type RoomMode = 'BR' | 'TDM' | 'FFA';
+type RoomMode = 'BR' | 'TDM' | 'FFA' | 'CONQUEST';
 
 interface PlayerRuntime {
   username: string;
@@ -115,6 +118,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   private grenadeSim!: GrenadeSimulation;
   private botDirector!: HumanoidBotDirector;
   private brZone!: BrZoneControllerState;
+  private conquestState?: ConquestState;
   private readonly runtimeBySession = new Map<string, PlayerRuntime>();
   private readonly sessionByUsername = new Map<string, string>();
   private readonly clientBySession = new Map<string, Client>();
@@ -155,7 +159,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const requestedMap = String(options?.map ?? options?.map_name ?? 'industrial').trim().toLowerCase();
     this.geometry = loadWorldGeometry(requestedMap, WARBOTS_MAPS) ?? loadWorldGeometry('industrial', WARBOTS_MAPS)!;
     const modeRaw = String(options?.mode ?? 'BR').trim().toUpperCase();
-    this.roomMode = modeRaw === 'TDM' ? 'TDM' : modeRaw === 'FFA' ? 'FFA' : 'BR';
+    this.roomMode = modeRaw === 'TDM' ? 'TDM' : modeRaw === 'FFA' ? 'FFA' : modeRaw === 'CONQUEST' ? 'CONQUEST' : 'BR';
     this.roomKey = String(options?.room ?? `${this.roomMode.toLowerCase()}-${this.geometry.name}`).trim();
     this.roomDisplayName = String(options?.name ?? `${this.geometry.name.toUpperCase()} (${this.roomMode})`).trim().slice(0, 48);
 
@@ -163,6 +167,24 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     this.state.room_mode = this.roomMode;
     this.state.room_state = 'active';
     this.brZone = initBrZoneState(this.geometry, this.state);
+    if (this.roomMode === 'CONQUEST') {
+      this.conquestState = createConquestState(this.geometry.spawns);
+      this.state.tickets_a = this.conquestState.ticketsA;
+      this.state.tickets_b = this.conquestState.ticketsB;
+      for (const obj of this.conquestState.objectives) {
+        const s = new ObjectiveState();
+        s.id = obj.id;
+        s.x = obj.x;
+        s.y = obj.y;
+        s.z = obj.z;
+        s.radius = obj.radius;
+        s.owner = obj.owner;
+        s.capturing_team = obj.capturing_team;
+        s.progress = obj.progress;
+        s.contested = obj.contested;
+        this.state.objectives.set(obj.id, s);
+      }
+    }
 
     this.rewind = this.allowRewindState({ maxRewindMs: 400 });
     this.rewind.attachAll(this.state.players, { fields: ['x', 'y', 'z', 'pitch'], mode: 'snapshot', interpolate: 'linear' });
@@ -308,10 +330,15 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
 
   onDispose() {
     warbotsActiveRooms.delete(this.roomId);
+    invalidateDirectoryCache('warbots');
+  }
+
+  private isTeamMode(): boolean {
+    return this.roomMode === 'TDM' || this.roomMode === 'CONQUEST';
   }
 
   private pickTeam(): string {
-    if (this.roomMode === 'TDM') {
+    if (this.isTeamMode()) {
       let a = 0;
       let b = 0;
       for (const p of this.state.players.values()) {
@@ -347,11 +374,15 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       dt,
       now,
       (shot) => this.resolveBotShot(shot),
+      this.conquestState?.objectives,
     );
 
     this.stepGrenades(dt);
     if (this.roomMode === 'BR') {
       this.stepBattleRoyaleZone(dt);
+    } else if (this.roomMode === 'CONQUEST' && this.conquestState) {
+      stepConquest(this.conquestState, this.state.players.values(), dt);
+      this.syncConquestState();
     }
     this.updateAliveCount();
   }
@@ -517,7 +548,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
 
     for (const other of this.state.players.values()) {
       if (other.username === p.username || other.is_dead) continue;
-      if (this.roomMode === 'TDM' && other.team === p.team) continue;
+      if (this.isTeamMode() && other.team === p.team) continue;
       const rewoundHealth = Number(seen.value(other, 'health'));
       if (Number.isFinite(rewoundHealth) && rewoundHealth <= 0) continue;
       const rx = Number(seen.value(other, 'x'));
@@ -576,7 +607,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     let bestZone: HitZone = 'torso';
     for (const other of this.state.players.values()) {
       if (other.username === shooter.username || other.is_dead) continue;
-      if (this.roomMode === 'TDM' && other.team === shooter.team) continue;
+      if (this.isTeamMode() && other.team === shooter.team) continue;
       this.posScratch[0] = other.x;
       this.posScratch[1] = other.y;
       this.posScratch[2] = other.z;
@@ -659,10 +690,17 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
         if (this.state.score_a >= 40 || this.state.score_b >= 40) {
           this.state.winner = this.state.score_a >= 40 ? 'TEAM A' : 'TEAM B';
           this.state.room_state = 'finished';
+          void this.lock();
+          this.updateRoomListing();
         }
+      } else if (this.roomMode === 'CONQUEST' && this.conquestState) {
+        awardConquestKill(this.conquestState, attacker.team);
+        this.syncConquestState();
       } else if (this.roomMode === 'FFA' && attacker.kills >= 20) {
         this.state.winner = attacker.username;
         this.state.room_state = 'finished';
+        void this.lock();
+        this.updateRoomListing();
       }
     } else {
       this.broadcast('elimination', { killer: 'STORM', victim: target.username, weapon: 'zone', headshot: false });
@@ -674,7 +712,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
     const weapon = p ? getWeapon(p.weapon_id) : undefined;
-    if (!rt || !p || !weapon || p.is_dead) return;
+    if (!rt || !p || !weapon || p.is_dead || this.state.room_state === 'finished') return;
     if (p.ammo >= weapon.magazine || p.reserve_ammo <= 0 || Date.now() < rt.reloadUntil) return;
     const token = ++rt.reloadToken;
     const reloadingWeapon = p.weapon_id;
@@ -694,7 +732,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
     const nextId = String(raw?.weapon ?? '').trim();
-    if (!rt || !p || p.is_dead) return;
+    if (!rt || !p || p.is_dead || this.state.room_state === 'finished') return;
     if (nextId !== p.primary_weapon && nextId !== p.secondary_weapon) return;
     if (nextId === p.weapon_id) return;
     const weapon = getWeapon(nextId);
@@ -712,7 +750,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   private handleGrenade(client: Client, raw: any): void {
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
-    if (!rt || !p || p.is_dead || p.grenades <= 0) return;
+    if (!rt || !p || p.is_dead || p.grenades <= 0 || this.state.room_state === 'finished') return;
     const kind: ThrowableKind = raw?.kind === 'impact' ? 'impact' : 'frag';
     const pos: Vec3 = [Number(raw?.pos?.[0]), Number(raw?.pos?.[1]), Number(raw?.pos?.[2])];
     const vel: Vec3 = [Number(raw?.vel?.[0]), Number(raw?.vel?.[1]), Number(raw?.vel?.[2])];
@@ -767,7 +805,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       const ownerClient = ownerSession ? this.clientBySession.get(ownerSession) : undefined;
       for (const target of this.state.players.values()) {
         if (target.is_dead) continue;
-        if (owner && target.username !== owner.username && this.roomMode === 'TDM' && target.team === owner.team) continue;
+        if (owner && target.username !== owner.username && this.isTeamMode() && target.team === owner.team) continue;
         const dmg = grenadeDamageAt(exp.kind, exp.position, [target.x, target.y + 0.9, target.z], this.geometry);
         if (dmg > 0) this.applyDamage(owner, target, dmg, 'blast', ownerClient);
       }
@@ -777,7 +815,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   private handlePickupLoot(client: Client, raw: any): void {
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
-    if (!rt || !p) return;
+    if (!rt || !p || this.state.room_state === 'finished') return;
     const loot = tryPickupLoot(this.geometry, this.state, p, rt, String(raw?.id ?? ''));
     if (loot) {
       client.send('loot_picked', { id: loot.id, kind: loot.kind, item_id: loot.item_id });
@@ -881,6 +919,29 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     this.state.alive_count = this.countAlive();
   }
 
+  private syncConquestState(): void {
+    const c = this.conquestState;
+    if (!c) return;
+    this.state.tickets_a = c.ticketsA;
+    this.state.tickets_b = c.ticketsB;
+    for (let i = 0; i < c.objectives.length; i++) {
+      const obj = c.objectives[i];
+      const s = this.state.objectives.get(obj.id);
+      if (s) {
+        s.owner = obj.owner;
+        s.capturing_team = obj.capturing_team;
+        s.progress = obj.progress;
+        s.contested = obj.contested;
+      }
+    }
+    if (c.roomState === 'finished' && this.state.room_state !== 'finished') {
+      this.state.winner = c.winner;
+      this.state.room_state = 'finished';
+      void this.lock();
+      this.updateRoomListing();
+    }
+  }
+
   private checkBattleRoyaleWin(): void {
     if (this.roomMode !== 'BR' || this.state.room_state !== 'active' || this.state.players.size < 2) return;
     let aliveCount = 0;
@@ -921,5 +982,6 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       botCount: bots,
       roomState: this.state.room_state,
     });
+    invalidateDirectoryCache('warbots');
   }
 }

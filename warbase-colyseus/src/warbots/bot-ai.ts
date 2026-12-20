@@ -107,30 +107,33 @@ export class HumanoidBotDirector {
   constructor(private readonly geometry: WorldGeometry, private readonly targetCount = 6) {}
 
   syncRoster(players: Map<string, BotActor>, mode: string, now: number): { joined: BotActor[]; removed: string[] } {
+    const isTeamMode = mode === 'TDM' || mode === 'CONQUEST';
     let humanCount = 0;
     for (const p of players.values()) {
       if (!p.is_bot) humanCount++;
     }
-    const desiredBots =
-      mode === 'BR'
-        ? Math.max(0, this.targetCount - humanCount)
-        : humanCount > 0
-          ? Math.max(0, Math.min(this.targetCount, this.targetCount - humanCount))
-          : 0;
+    const finalDesired =
+      mode === 'CONQUEST' && humanCount === 0
+        ? this.targetCount
+        : mode === 'BR'
+          ? Math.max(0, this.targetCount - humanCount)
+          : humanCount > 0
+            ? Math.max(0, Math.min(this.targetCount, this.targetCount - humanCount))
+            : 0;
 
     const removed: string[] = [];
-    while (this.botNames.length > desiredBots) {
+    while (this.botNames.length > finalDesired) {
       const name = this.botNames.pop()!;
       this.brains.delete(name);
       removed.push(name);
     }
 
     const joined: BotActor[] = [];
-    while (this.botNames.length < desiredBots) {
+    while (this.botNames.length < finalDesired) {
       const idx = this.serial++;
       const baseName = BOT_CALLSIGNS[idx % BOT_CALLSIGNS.length];
       const username = idx < BOT_CALLSIGNS.length ? baseName : `${baseName}-${idx}`;
-      const team = mode === 'TDM' ? (idx % 2 === 0 ? 'A' : 'B') : `BR_${idx}`;
+      const team = isTeamMode ? (idx % 2 === 0 ? 'A' : 'B') : `BR_${idx}`;
       const spawn = this.geometry.spawns[idx % this.geometry.spawns.length];
       const weaponId = idx % 3 === 0 ? 'm4' : idx % 3 === 1 ? 'ak47' : 'mp5';
       const weapon = getWeapon(weaponId)!;
@@ -194,9 +197,11 @@ export class HumanoidBotDirector {
     dt: number,
     now: number,
     onShot: (shot: BotShotEvent) => void,
+    objectives?: ReadonlyArray<{ x: number; y: number; z: number; owner: string; capturing_team: string }>,
   ): void {
     const safeRadius = Math.max(6, zoneRadius - 4);
     const safeRadiusSq = safeRadius * safeRadius;
+    const isTeamMode = mode === 'TDM' || mode === 'CONQUEST';
 
     for (let i = 0; i < this.botNames.length; i++) {
       const name = this.botNames[i];
@@ -227,7 +232,7 @@ export class HumanoidBotDirector {
       eye[1] = bot.y + 1.55;
       eye[2] = bot.z;
 
-      const target = this.selectVisibleTarget(bot, brain, players, mode, eye, now);
+      const target = this.selectVisibleTarget(bot, brain, players, isTeamMode, eye, now);
       const zDx = bot.x - zoneCenter[0];
       const zDz = bot.z - zoneCenter[1];
       const outsideSafeZone = mode === 'BR' && zDx * zDx + zDz * zDz > safeRadiusSq;
@@ -310,7 +315,9 @@ export class HumanoidBotDirector {
         const px = brain.patrolTarget[0] - bot.x;
         const pz = brain.patrolTarget[2] - bot.z;
         if (px * px + pz * pz < 4.84 || now >= brain.repathAt) {
-          brain.patrolTarget = this.pickWaypoint(bot.x, bot.z);
+          brain.patrolTarget = objectives && objectives.length > 0 && mode === 'CONQUEST'
+            ? this.pickObjectiveWaypoint(bot.team, objectives, bot.x, bot.z)
+            : this.pickWaypoint(bot.x, bot.z);
           brain.repathAt = now + 4000 + Math.random() * 3000;
         }
         bot.yaw = Math.atan2(brain.patrolTarget[0] - bot.x, brain.patrolTarget[2] - bot.z);
@@ -386,7 +393,7 @@ export class HumanoidBotDirector {
     bot: BotActor,
     brain: BotBrainState,
     players: Map<string, BotActor>,
-    mode: string,
+    isTeamMode: boolean,
     eye: readonly [number, number, number],
     now: number,
   ): BotActor | undefined {
@@ -396,7 +403,7 @@ export class HumanoidBotDirector {
     if (now < brain.scanNextAt) {
       if (!brain.lastTarget) return undefined;
       const cached = players.get(brain.lastTarget);
-      if (cached && !cached.is_dead && !(mode === 'TDM' && cached.team === bot.team)) {
+      if (cached && !cached.is_dead && !(isTeamMode && cached.team === bot.team)) {
         const dx = cached.x - bot.x;
         const dy = cached.y - bot.y;
         const dz = cached.z - bot.z;
@@ -415,7 +422,7 @@ export class HumanoidBotDirector {
 
     for (const other of players.values()) {
       if (other.username === bot.username || other.is_dead) continue;
-      if (mode === 'TDM' && other.team === bot.team) continue;
+      if (isTeamMode && other.team === bot.team) continue;
       const dx = other.x - bot.x;
       const dy = other.y - bot.y;
       const dz = other.z - bot.z;
@@ -430,6 +437,24 @@ export class HumanoidBotDirector {
       }
     }
     return target;
+  }
+
+  private pickObjectiveWaypoint(
+    team: string,
+    objectives: ReadonlyArray<{ x: number; y: number; z: number; owner: string; capturing_team: string }>,
+    nearX: number,
+    nearZ: number,
+  ): Vec3 {
+    const priority: Array<{ x: number; y: number; z: number }> = [];
+    for (let i = 0; i < objectives.length; i++) {
+      if (objectives[i].owner !== team) priority.push(objectives[i]);
+    }
+    const pool = priority.length > 0 ? priority : objectives;
+    const obj = pool[Math.floor(Math.random() * pool.length)];
+    const dx = obj.x - nearX;
+    const dz = obj.z - nearZ;
+    if (dx * dx + dz * dz > 9) return [obj.x, obj.y, obj.z];
+    return this.pickWaypoint(nearX, nearZ);
   }
 
   private pickWaypoint(nearX: number, nearZ: number): Vec3 {

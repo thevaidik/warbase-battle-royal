@@ -73,6 +73,29 @@ export class WarBotsProjectileState extends schema({
   active: t.number().default(1),
 }, 'WarBotsProjectileStateBase') {}
 
+export class WarBotsObjectiveState extends Schema {
+  id = '';
+  x = 0;
+  y = 0;
+  z = 0;
+  owner = '';
+  capturing_team = '';
+  progress = 0;
+  contested = false;
+  radius = 12;
+}
+defineTypes(WarBotsObjectiveState, {
+  id: 'string',
+  x: 'float32',
+  y: 'float32',
+  z: 'float32',
+  owner: 'string',
+  capturing_team: 'string',
+  progress: 'float32',
+  contested: 'boolean',
+  radius: 'float32',
+});
+
 export class WarBotsBattleState extends Schema {
   players = new MapSchema<WarBotsPlayerState>();
   loot = new MapSchema<LootItemState>();
@@ -94,6 +117,9 @@ export class WarBotsBattleState extends Schema {
   zone_phase = 0;
   zone_damage = 2;
   match_time_s = 0;
+  objectives = new MapSchema<WarBotsObjectiveState>();
+  tickets_a = 500;
+  tickets_b = 500;
 }
 defineTypes(WarBotsBattleState, {
   players: { map: WarBotsPlayerState },
@@ -116,4 +142,7 @@ defineTypes(WarBotsBattleState, {
   zone_phase: 'number',
   zone_damage: 'number',
   match_time_s: 'float32',
+  objectives: { map: WarBotsObjectiveState },
+  tickets_a: 'number',
+  tickets_b: 'number',
 });

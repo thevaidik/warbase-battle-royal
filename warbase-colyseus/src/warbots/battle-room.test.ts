@@ -199,3 +199,80 @@ test('BR storm damages outside players deterministically and finishes with Victo
     await colyseus.shutdown();
   }
 });
+
+test('WarBots Conquest initializes objectives, captures flags, bleeds tickets, and blocks post-finish actions', async () => {
+  const colyseus = await createTestServer();
+  try {
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'military_base', mode: 'CONQUEST', bots: 0 });
+    const a1 = await colyseus.connectTo(room, { username: 'CapA', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+    const b1 = await colyseus.connectTo(room, { username: 'DefB', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+    assert.equal(room.state.objectives.size, 4);
+    assert.equal(room.state.tickets_a, 500);
+    assert.equal(room.state.tickets_b, 500);
+
+    const pA = room.state.players.get('CapA')!;
+    const pB = room.state.players.get('DefB')!;
+    pA.team = 'A';
+    pB.team = 'B';
+    pB.armor = 0;
+
+    const runtimeMap = (room as any).runtimeBySession as Map<string, { protectedUntil: number }>;
+    for (const rt of runtimeMap.values()) rt.protectedUntil = 0;
+
+    // Stand team A inside objective A and step simulation until captured
+    const objA = room.state.objectives.get('A')!;
+    pA.x = objA.x;
+    pA.y = objA.y;
+    pA.z = objA.z;
+    pB.x = objA.x + 80;
+    pB.y = objA.y;
+    pB.z = objA.z;
+
+    for (let i = 0; i < 60; i++) {
+      (room as any).stepSimulation(50);
+    }
+    assert.equal(objA.capturing_team, 'A');
+    assert.ok(objA.progress > 0 && objA.progress < 1);
+
+    for (let i = 0; i < 80; i++) {
+      (room as any).stepSimulation(50);
+    }
+    assert.equal(objA.owner, 'A');
+    assert.equal(objA.capturing_team, '');
+    assert.equal(objA.progress, 0);
+
+    // Lethal kill deducts 1 ticket from victim's team B
+    const ticketsBeforeKill = room.state.tickets_b;
+    pA.x = objA.x; pA.y = objA.y; pA.z = objA.z;
+    pB.x = objA.x; pB.y = objA.y; pB.z = objA.z + 1.5;
+    pB.health = 50;
+    await room.waitForNextPatch();
+    a1.send('fire', { shot_id: 1, yaw: 0, pitch: 0, origin: [objA.x, objA.y + 1.62, objA.z] });
+    await room.waitForNextPatch();
+    assert.equal(pB.is_dead, true);
+    assert.equal(room.state.tickets_b, ticketsBeforeKill - 1);
+
+    // Exhaust team B tickets to finish Conquest cleanly and lock room
+    for (let i = 0; i < 110; i++) {
+      if (room.state.room_state === 'finished') break;
+      if ((room as any).conquestState.ticketsB > 1) (room as any).conquestState.ticketsB = 1;
+      (room as any).stepSimulation(50);
+    }
+    assert.equal(room.state.room_state, 'finished');
+    assert.equal(room.state.winner, 'A');
+    assert.equal(room.locked, true);
+
+    // Post-finish action guard rejects reload/grenade/loot
+    const grenadesBefore = pA.grenades;
+    const weaponBefore = pA.weapon_id;
+    a1.send('select_weapon', { weapon: 'pistol' });
+    a1.send('grenade', { kind: 'frag', pos: [0, 1.5, 0], vel: [0, 1, 5] });
+    await room.waitForNextPatch();
+    assert.equal(pA.weapon_id, weaponBefore);
+    assert.equal(pA.grenades, grenadesBefore);
+    void b1;
+  } finally {
+    await colyseus.cleanup();
+    await colyseus.shutdown();
+  }
+});

@@ -65,7 +65,7 @@ export function buildWarBotsRoomDirectory(
   const defaultIds = new Set<string>();
 
   const defaults: WarBotsRoomDirectoryEntry[] = WARBOTS_MAPS.map((map) => {
-    const mode = map === 'arena' ? 'TDM' : map === 'canyon' ? 'FFA' : 'BR';
+    const mode = map === 'arena' ? 'TDM' : map === 'canyon' ? 'FFA' : map === 'military_base' ? 'CONQUEST' : 'BR';
     const id = `${mode.toLowerCase()}-${map}`;
     defaultIds.add(id);
     const room = byRoomId.get(id);

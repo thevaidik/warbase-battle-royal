@@ -2,7 +2,7 @@ import { createRoom } from '@colyseus/core/MatchMaker';
 import type { Application } from 'express';
 import { performance } from 'node:perf_hooks';
 import { GAME_PROTOCOL_VERSION } from '../schema.js';
-import { GAME_REGISTRY, normalizeGameTag, type GameTag } from '../game-registry.js';
+import { GAME_REGISTRY, getCachedDirectory, invalidateDirectoryCache, normalizeGameTag } from '../game-registry.js';
 import { activeRooms } from '../battle-room.js';
 import { warbotsActiveRooms } from '../warbots/battle-room.js';
 import { WARBOTS_PROTOCOL_VERSION } from '../warbots/schema.js';
@@ -31,7 +31,6 @@ export interface ApiRoutesDeps {
 
 /** Register tag-aware HTTP routes (/health, /api/maps, /api/rooms, /api/admission, /internal/metrics). */
 export function registerPublicApiRoutes(app: Application, deps: ApiRoutesDeps): void {
-  const directoryCache = new Map<GameTag, { expiresAt: number; payload: Record<string, unknown> }>();
 
   app.get('/health', (_req, res) => res.json(HEALTH_PAYLOAD));
   app.get('/healthcheck', (_req, res) => res.json(HEALTH_PAYLOAD));
@@ -112,15 +111,8 @@ export function registerPublicApiRoutes(app: Application, deps: ApiRoutesDeps): 
 
   app.get('/api/rooms', async (req, res) => {
     const tag = normalizeGameTag(req.query?.game);
-    const now = performance.now();
-    const cached = directoryCache.get(tag);
-    if (cached && now < cached.expiresAt) {
-      return res.json(cached.payload);
-    }
     try {
-      const payload = await GAME_REGISTRY[tag].buildDirectory();
-      directoryCache.set(tag, { expiresAt: now + DIRECTORY_CACHE_TTL_MS, payload });
-      return res.json(payload);
+      return res.json(await getCachedDirectory(tag, DIRECTORY_CACHE_TTL_MS));
     } catch {
       return res.status(503).json({ error: 'room_directory_unavailable' });
     }
@@ -151,7 +143,7 @@ export function registerPublicApiRoutes(app: Application, deps: ApiRoutesDeps): 
     }
     try {
       await createRoom(descriptor.colyseusRoomName, parsed.options);
-      directoryCache.delete(tag);
+      invalidateDirectoryCache(tag);
       return res.status(201).json(parsed.responseBody);
     } catch (error) {
       if (!(error instanceof Error) || !['Room creation capacity reached', 'Room creation rate limited'].includes(error.message)) {

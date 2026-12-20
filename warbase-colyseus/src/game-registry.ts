@@ -79,7 +79,7 @@ export const GAME_REGISTRY: Record<GameTag, GameTagDescriptor> = {
         return { ok: false, error: 'unsupported_map' };
       }
       const mode = String(body?.mode ?? 'BR').trim().toUpperCase();
-      if (mode !== 'BR' && mode !== 'TDM' && mode !== 'FFA') {
+      if (mode !== 'BR' && mode !== 'TDM' && mode !== 'FFA' && mode !== 'CONQUEST') {
         return { ok: false, error: 'unsupported_mode' };
       }
       const roomKey = `custom-${randomUUID().slice(0, 8)}`;
@@ -93,6 +93,22 @@ export const GAME_REGISTRY: Record<GameTag, GameTagDescriptor> = {
     },
   },
 };
+
+const directoryCache = new Map<GameTag, { expiresAt: number; payload: Record<string, unknown> }>();
+
+export function invalidateDirectoryCache(tag?: GameTag): void {
+  if (tag) directoryCache.delete(tag);
+  else directoryCache.clear();
+}
+
+export async function getCachedDirectory(tag: GameTag, ttlMs = 750): Promise<Record<string, unknown>> {
+  const now = performance.now();
+  const cached = directoryCache.get(tag);
+  if (cached && now < cached.expiresAt) return cached.payload;
+  const payload = await GAME_REGISTRY[tag].buildDirectory();
+  directoryCache.set(tag, { expiresAt: now + ttlMs, payload });
+  return payload;
+}
 
 // Re-export Vec3 type convenience check so game-registry stays self-contained
 export type { Vec3 };
