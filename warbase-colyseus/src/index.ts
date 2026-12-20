@@ -115,8 +115,8 @@ const gameServer = new Server({
 });
 
 const battleHandler = gameServer.define('battle', BattleRoom).filterBy(['room']);
-const warbotsHandler = gameServer.define('warbots_battle', WarBotsBattleRoom).filterBy(['room']);
-configureRealtimeLobby(gameServer, battleHandler, warbotsHandler);
+gameServer.define('warbots_battle', WarBotsBattleRoom).filterBy(['room']);
+configureRealtimeLobby(gameServer, battleHandler);
 gameServer.define('conquest_queue', ConquestQueue).filterBy(['map']);
 
 let shuttingDown = false;
