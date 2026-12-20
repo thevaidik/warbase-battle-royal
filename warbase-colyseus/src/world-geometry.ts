@@ -5,7 +5,11 @@ import { capsuleTriangle, type CapsuleContact } from './capsule-contact.js';
 // These IDs exactly match MainMenu.PLAYABLE_MAPS in the Godot client. Keep the
 // list explicit so unsupported maps fail closed instead of receiving fake floors.
 export const PLAYABLE_MAPS = Object.freeze(['football', 'industrial', 'canyon', 'military_base', 'cosmodrome', 'dam', 'skyline'] as const);
+export const WARBOTS_MAPS = Object.freeze(['arena', 'industrial', 'football', 'canyon', 'military_base'] as const);
+export const ALL_SUPPORTED_MAPS = Object.freeze(['arena', 'football', 'industrial', 'canyon', 'military_base', 'cosmodrome', 'dam', 'skyline'] as const);
 export type PlayableMap = typeof PLAYABLE_MAPS[number];
+export type WarBotsMap = typeof WARBOTS_MAPS[number];
+export type SupportedMap = typeof ALL_SUPPORTED_MAPS[number];
 export type Vec3 = readonly [x: number, y: number, z: number];
 
 /** Settlement uses capsule support; quantizing a free-flight pose is not contact. */
@@ -39,7 +43,7 @@ type GeometryBuffers = { vertices: Float32Array; nodes: BvhNode[]; order: Uint32
 type CollisionScratch = { stack: number[]; candidateTriangles: number[]; fraction: number; normalY: number };
 type CollisionCandidates = readonly number[] | null;
 
-const geometryCache = new Map<PlayableMap, WorldGeometry>();
+const geometryCache = new Map<SupportedMap, WorldGeometry>();
 function canonicalMove(p: Vec3): Vec3 { return p.map(value => Math.floor(value * 1000 + 0.5) / 1000) as unknown as Vec3; }
 
 function finiteVec(value: Vec3): boolean { return value.length === 3 && value.every(Number.isFinite); }
@@ -166,7 +170,7 @@ function testCollisionTriangle(data: GeometryBuffers, triangle: number, ox: numb
   scratch.normalY = ny / length;
 }
 
-function validateMap(name: PlayableMap, encoded: EncodedMap): GeometryBuffers {
+function validateMap(name: SupportedMap, encoded: EncodedMap): GeometryBuffers {
   if (encoded.name !== undefined && encoded.name !== name) throw new Error(`Map dataset name mismatch: expected ${name}, got ${encoded.name}`);
   if (!Array.isArray(encoded.triangles) || encoded.triangles.length === 0 || encoded.triangles.length % 9 !== 0) throw new Error(`Invalid ${name} triangle data`);
   if (!Array.isArray(encoded.nodes) || encoded.nodes.length === 0 || encoded.nodes.length % 10 !== 0 || encoded.order.length !== encoded.triangles.length / 9) throw new Error(`Invalid ${name} BVH data`);
@@ -185,7 +189,7 @@ function validateMap(name: PlayableMap, encoded: EncodedMap): GeometryBuffers {
 
 /** Immutable collision/query instance; separate rooms can own different maps concurrently. */
 export class WorldGeometry {
-  readonly name: PlayableMap;
+  readonly name: SupportedMap;
   readonly navStep: number;
   readonly spawns: readonly Vec3[];
   private flightPropVertices = new Float32Array();
@@ -220,7 +224,7 @@ export class WorldGeometry {
     if (this.candidateStackPool.length < 8) this.candidateStackPool.push(s);
   }
 
-  constructor(name: PlayableMap, encoded: EncodedMap) {
+  constructor(name: SupportedMap, encoded: EncodedMap) {
     this.name = name;
     this.navStep = Number.isFinite(encoded.nav_step) && (encoded.nav_step ?? 0) > 0 ? encoded.nav_step! : 2;
     this.buffers = validateMap(name, encoded);
@@ -531,14 +535,14 @@ export class WorldGeometry {
 
 }
 
-export function normalizeMapId(value: unknown): PlayableMap | null {
+export function normalizeMapId(value: unknown, allowedMaps: readonly string[] = PLAYABLE_MAPS): PlayableMap | null {
   const name = String(value ?? '').trim().toLowerCase();
-  return (PLAYABLE_MAPS as readonly string[]).includes(name) ? name as PlayableMap : null;
+  return allowedMaps.includes(name) ? name as PlayableMap : null;
 }
 
 /** Loads a validated map lazily and caches an immutable instance per map ID. */
-export function loadWorldGeometry(mapName: unknown): WorldGeometry | null {
-  const name = normalizeMapId(mapName);
+export function loadWorldGeometry(mapName: unknown, allowedMaps: readonly string[] = PLAYABLE_MAPS): WorldGeometry | null {
+  const name = normalizeMapId(mapName, allowedMaps) as SupportedMap | null;
   if (!name) return null;
   const cached = geometryCache.get(name);
   if (cached) return cached;
@@ -551,7 +555,7 @@ export function loadWorldGeometry(mapName: unknown): WorldGeometry | null {
 
 /** Release an unused startup-prewarm reference; rooms already holding the instance remain safe. */
 export function releaseWorldGeometry(mapName: unknown): void {
-  const name = String(mapName ?? '').trim().toLowerCase() as PlayableMap;
+  const name = String(mapName ?? '').trim().toLowerCase() as SupportedMap;
   geometryCache.delete(name);
 }
 

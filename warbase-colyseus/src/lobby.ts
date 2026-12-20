@@ -14,7 +14,9 @@ export class AuthenticatedLobbyRoom extends LobbyRoom {
 }
 
 /** Register the official Colyseus realtime lobby and enable battle listings. */
-export function configureRealtimeLobby(server: Server, battle: RegisteredHandler): void {
-  battle.enableRealtimeListing();
+export function configureRealtimeLobby(server: Server, ...handlers: RegisteredHandler[]): void {
+  for (const handler of handlers) {
+    handler.enableRealtimeListing();
+  }
   server.define('lobby', AuthenticatedLobbyRoom);
 }

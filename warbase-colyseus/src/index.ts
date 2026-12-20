@@ -10,8 +10,11 @@ import { createRoom } from '@colyseus/core/MatchMaker';
 import express from 'express';
 import { WebSocketTransport } from '@colyseus/ws-transport';
 import { BattleRoom, activeRooms } from './battle-room.js';
+import { WarBotsBattleRoom, warbotsActiveRooms } from './warbots/battle-room.js';
+import { WARBOTS_PROTOCOL_VERSION } from './warbots/schema.js';
+import { buildWarBotsRoomDirectory, listLiveWarBotsRooms, WARBOTS_MAP_NAMES } from './warbots/room-directory.js';
 import { prewarmBotNavigation } from './bot-simulation.js';
-import { loadWorldGeometry, PLAYABLE_MAPS, releaseWorldGeometry } from './world-geometry.js';
+import { loadWorldGeometry, PLAYABLE_MAPS, releaseWorldGeometry, WARBOTS_MAPS } from './world-geometry.js';
 import { processOperationsMetrics, processTimingSnapshot, roomOperationsMetrics, serviceOperationsMetrics } from './operations-metrics.js';
 import { createOperationsMetricsHandler } from './metrics-handler.js';
 import { configureBattleAdmission, loadAdmissionGatewaySecret, loadAdmissionSecret } from './admission.js';
@@ -92,7 +95,7 @@ const gameServer = new Server({
     }
     mountOperationsTools(app, { monitorEnabled, localPlaygroundEnabled: localMonitorEnabled,
       host, production: process.env.NODE_ENV === 'production', adminGuard: privateAdmin?.guard });
-    const health = (_req: any, res: any) => res.json({ status: 'ok', server: 'warbase-colyseus', protocol: 'colyseus', game_protocol: GAME_PROTOCOL_VERSION, version: '0.18.10' });
+    const health = (_req: any, res: any) => res.json({ status: 'ok', server: 'warbase-colyseus', protocol: 'colyseus', game_protocol: GAME_PROTOCOL_VERSION, version: '0.18.10', games: { warbase: GAME_PROTOCOL_VERSION, warbots: WARBOTS_PROTOCOL_VERSION } });
     app.get('/health', health);
     app.get('/healthcheck', health);
     app.get('/internal/metrics', createOperationsMetricsHandler(operationsToken, () => {
@@ -103,7 +106,7 @@ const gameServer = new Server({
       return {
         service: 'warbase-colyseus',
         uptime_seconds: Math.floor(process.uptime()),
-        rooms: { active: activeRooms.size, clients: [...activeRooms.values()].reduce((n, room) => n + room.clients, 0), bots: [...activeRooms.values()].reduce((n, room) => n + room.bots, 0) },
+        rooms: { active: activeRooms.size, warbots_active: warbotsActiveRooms.size, clients: [...activeRooms.values(), ...warbotsActiveRooms.values()].reduce((n, room) => n + room.clients, 0), bots: [...activeRooms.values(), ...warbotsActiveRooms.values()].reduce((n, room) => n + room.bots, 0) },
         simulation: { active_room_aggregates: { ticks: tickCount, over_budget_ticks: sum('tickOverruns'), late_ticks: sum('lateTicks'), average_tick_ms: tickCount ? tickDuration / tickCount : 0,
           max_tick_ms: maxTickMs }, patch_rates_hz: [...new Set(roomMetrics.map(r => r.patchRateHz).filter(Boolean))], recent_window: processTimingSnapshot(),
           event_loop_delay: { p95_ms: eventLoopDelay.percentile(95) / 1e6, max_ms: eventLoopDelay.max / 1e6 } },
@@ -117,22 +120,54 @@ const gameServer = new Server({
         process: { rss_bytes: process.memoryUsage().rss, heap_used_bytes: process.memoryUsage().heapUsed },
       };
     }));
-    app.get('/api/maps', (_req, res) => res.json({ maps: PLAYABLE_MAPS.map((map) => ({ id: map, mode: defaultMode(map) })) }));
+    app.get('/api/maps', (req, res) => {
+      const game = String(req.query?.game ?? 'warbase').trim().toLowerCase();
+      if (game === 'warbots') {
+        return res.json({ game: 'warbots', maps: WARBOTS_MAPS.map((map) => ({ id: map, name: WARBOTS_MAP_NAMES[map] ?? map })) });
+      }
+      return res.json({ maps: PLAYABLE_MAPS.map((map) => ({ id: map, mode: defaultMode(map) })) });
+    });
     if (admission) app.post('/api/admission', admission.issueTicket);
-    app.get('/api/rooms', async (_req, res) => {
-      try { return res.json(buildRoomDirectory(await listLiveBattleRooms())); }
+    app.get('/api/rooms', async (req, res) => {
+      const game = String(req.query?.game ?? 'warbase').trim().toLowerCase();
+      try {
+        if (game === 'warbots') return res.json(buildWarBotsRoomDirectory(await listLiveWarBotsRooms()));
+        return res.json(buildRoomDirectory(await listLiveBattleRooms()));
+      }
       catch { return res.status(503).json({ error: 'room_directory_unavailable' }); }
     });
     app.get('/api/rooms/:name', async (req, res) => {
+      const game = String(req.query?.game ?? 'warbase').trim().toLowerCase();
       try {
+        if (game === 'warbots') {
+          const room = (await listLiveWarBotsRooms()).find(r => r.room === req.params.name || r.id === req.params.name);
+          return room ? res.json(room) : res.status(404).json({ error: 'room_not_found' });
+        }
         const room = (await listLiveBattleRooms()).find(room => room.room === req.params.name || room.id === req.params.name);
         return room ? res.json(room) : res.status(404).json({ error: 'room_not_found' });
       } catch { return res.status(503).json({ error: 'room_directory_unavailable' }); }
     });
     app.post('/api/rooms', admission?.roomCreateMiddleware ?? ((_req: any, _res: any, next: any) => next()), async (req, res) => {
-      if (activeRooms.size >= 128) {
+      const game = String(req.body?.game ?? req.query?.game ?? 'warbase').trim().toLowerCase();
+      if (activeRooms.size + warbotsActiveRooms.size >= 128) {
         serviceOperationsMetrics.roomCreateRejected++;
         return res.status(503).json({ error: 'room_capacity_reached' });
+      }
+      if (game === 'warbots') {
+        const map = String(req.body?.map ?? '').trim().toLowerCase();
+        if (!WARBOTS_MAPS.includes(map as (typeof WARBOTS_MAPS)[number])) { serviceOperationsMetrics.roomCreateRejected++; return res.status(400).json({ error: 'unsupported_map' }); }
+        const mode = String(req.body?.mode ?? 'BR').trim().toUpperCase();
+        if (mode !== 'BR' && mode !== 'TDM' && mode !== 'FFA') { serviceOperationsMetrics.roomCreateRejected++; return res.status(400).json({ error: 'unsupported_mode' }); }
+        const roomKey = `custom-${randomUUID().slice(0, 8)}`;
+        const name = String(req.body?.name ?? '').trim().slice(0, 48) || `${WARBOTS_MAP_NAMES[map] ?? map} (${mode})`;
+        try {
+          await createRoom('warbots_battle', { game: 'warbots', room: roomKey, name, map, mode, bots: 6 });
+          return res.status(201).json({ room_id: roomKey, game: 'warbots', name, map, mode });
+        } catch (error) {
+          serviceOperationsMetrics.roomCreateRejected++;
+          console.error('Failed to create WarBots room', error);
+          return res.status(400).json({ error: 'room_creation_failed' });
+        }
       }
       const map = String(req.body?.map ?? '').trim().toLowerCase();
       if (!PLAYABLE_MAPS.includes(map as (typeof PLAYABLE_MAPS)[number])) { serviceOperationsMetrics.roomCreateRejected++; return res.status(400).json({ error: 'unsupported_map' }); }
@@ -144,7 +179,7 @@ const gameServer = new Server({
       const roomId = randomUUID();
       const name = String(req.body?.name ?? '').trim().slice(0, 48) || `${map} ${mode}`;
       try {
-        await createRoom('battle', { room: roomId, name, map, mode, time_of_day: timeOfDay });
+        await createRoom('battle', { game: 'warbase', room: roomId, name, map, mode, time_of_day: timeOfDay });
         return res.status(201).json({ room_id: roomId });
       } catch (error) {
         if (!(error instanceof Error) || !['Room creation capacity reached', 'Room creation rate limited'].includes(error.message)) serviceOperationsMetrics.roomCreateRejected++;
@@ -201,7 +236,8 @@ const gameServer = new Server({
 });
 
 const battleHandler = gameServer.define('battle', BattleRoom).filterBy(['room']);
-configureRealtimeLobby(gameServer, battleHandler);
+const warbotsHandler = gameServer.define('warbots_battle', WarBotsBattleRoom).filterBy(['room']);
+configureRealtimeLobby(gameServer, battleHandler, warbotsHandler);
 gameServer.define('conquest_queue', ConquestQueue).filterBy(['map']);
 let shuttingDown = false;
 async function shutdown(exitCode = 0): Promise<void> {
@@ -231,16 +267,28 @@ for (const map of PLAYABLE_MAPS) {
   prewarmBotNavigation(geometry);
   releaseWorldGeometry(map);
 }
+for (const wbMap of WARBOTS_MAPS) {
+  if (!loadWorldGeometry(wbMap, WARBOTS_MAPS)) throw new Error(`Unable to load WarBots geometry for ${wbMap}`);
+  releaseWorldGeometry(wbMap);
+}
 const navigationWarmMs = performance.now() - navigationWarmStarted;
 const navigationMemory = process.memoryUsage();
-console.log(`Bot navigation prewarmed for ${PLAYABLE_MAPS.length} maps in ${navigationWarmMs.toFixed(0)} ms (RSS ${(navigationMemory.rss / 1024 / 1024).toFixed(1)} MiB, heap ${(navigationMemory.heapUsed / 1024 / 1024).toFixed(1)} MiB)`);
+console.log(`Bot navigation prewarmed for ${PLAYABLE_MAPS.length} WarBase + ${WARBOTS_MAPS.length} WarBots maps in ${navigationWarmMs.toFixed(0)} ms (RSS ${(navigationMemory.rss / 1024 / 1024).toFixed(1)} MiB, heap ${(navigationMemory.heapUsed / 1024 / 1024).toFixed(1)} MiB)`);
 
-gameServer.listen(port, host).then(() => {
+gameServer.listen(port, host).then(async () => {
   const address = (gameServer as any).transport.server?.address?.();
   const boundPort = typeof address === 'object' && address ? address.port : port;
-  console.log(`WarBase Colyseus server listening on ${host}:${boundPort}`);
+  console.log(`Unified WarBase (v${GAME_PROTOCOL_VERSION}) + WarBots (v${WARBOTS_PROTOCOL_VERSION}) Colyseus server listening on ${host}:${boundPort}`);
   if (localMonitorEnabled) console.log(`Local Colyseus monitor: http://${host}:${boundPort}/monitor`);
   if (privateMonitorEnabled) console.log('Private Colyseus monitor enabled; expose it only through the host Tailscale address.');
+  const seedWarBotsRooms = [
+    { game: 'warbots', room: 'br-industrial', name: 'Industrial Zone (BR)', map: 'industrial', mode: 'BR', bots: 6 },
+    { game: 'warbots', room: 'tdm-arena', name: 'Arena (TDM)', map: 'arena', mode: 'TDM', bots: 6 },
+    { game: 'warbots', room: 'ffa-canyon', name: "Devil's Canyon (FFA)", map: 'canyon', mode: 'FFA', bots: 6 },
+  ];
+  for (const seed of seedWarBotsRooms) {
+    try { await createRoom('warbots_battle', seed); } catch { /* ignore if already created across workers */ }
+  }
 }).catch(async (error) => {
   console.error('Failed to start Colyseus server', error);
   await shutdown(1);

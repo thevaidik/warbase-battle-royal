@@ -10,7 +10,7 @@
     "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
     "start": "node dist/index.js",
     "dev": "HOST=127.0.0.1 ENABLE_LOCAL_MONITOR=1 tsx watch src/index.ts",
-    "test": "npm run check && node --import tsx --test src/*.test.ts",
+    "test": "npm run check && node --import tsx --test src/*.test.ts src/warbots/*.test.ts",
     "test:state-view": "node --import tsx --test repro/state-view/node.test.ts",
     "state-view:server": "node --import tsx repro/state-view/server.ts",
     "benchmark:geometry": "GEOMETRY_BENCHMARK=1 node --import tsx --test src/world-geometry.test.ts",

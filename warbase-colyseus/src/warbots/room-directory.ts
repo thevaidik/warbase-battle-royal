@@ -1,0 +1,101 @@
+import { query } from '@colyseus/core/MatchMaker';
+import { WARBOTS_MAPS } from '../world-geometry.js';
+
+export const WARBOTS_MAP_NAMES: Record<string, string> = {
+  industrial: 'Industrial Zone',
+  arena: 'Arena',
+  canyon: "Devil's Canyon",
+  football: 'Football Stadium',
+  military_base: 'Military Base',
+};
+
+export interface LiveWarBotsRoom {
+  id: string;
+  room: string;
+  name: string;
+  map: string;
+  mode: string;
+  game: 'warbots';
+  clients: number;
+  bots: number;
+  maxClients: number;
+  roomState: string;
+}
+
+export interface WarBotsRoomDirectoryEntry {
+  id: string;
+  name: string;
+  map: string;
+  mapName: string;
+  mode: string;
+  game: 'warbots';
+  playerCount: number;
+  botCount: number;
+  capacity: number;
+  roomState: string;
+  isDefault: boolean;
+}
+
+export async function listLiveWarBotsRooms(): Promise<LiveWarBotsRoom[]> {
+  const cached = await query({ name: 'warbots_battle', private: false });
+  return cached
+    .filter((room) => WARBOTS_MAPS.includes(String(room.metadata?.map ?? '') as (typeof WARBOTS_MAPS)[number]))
+    .map((room) => ({
+      id: room.roomId,
+      room: String(room.metadata?.room ?? room.roomId),
+      name: String(room.metadata?.name ?? `${WARBOTS_MAP_NAMES[String(room.metadata?.map)] ?? room.metadata?.map} ${room.metadata?.mode ?? 'BR'}`),
+      map: String(room.metadata?.map ?? 'industrial'),
+      mode: String(room.metadata?.mode ?? 'BR'),
+      game: 'warbots' as const,
+      clients: Number(room.clients ?? 0),
+      bots: Number(room.metadata?.botCount ?? 0),
+      maxClients: Number(room.maxClients ?? 24),
+      roomState: String(room.metadata?.roomState ?? 'active'),
+    }));
+}
+
+export function buildWarBotsRoomDirectory(live: LiveWarBotsRoom[]): { game: 'warbots'; online_players: number; rooms: WarBotsRoomDirectoryEntry[] } {
+  const activeLive = live.filter((r) => r.roomState !== 'finished');
+  const defaults: WarBotsRoomDirectoryEntry[] = WARBOTS_MAPS.map((map) => {
+    const mode = map === 'arena' ? 'TDM' : map === 'canyon' ? 'FFA' : 'BR';
+    const id = `${mode.toLowerCase()}-${map}`;
+    const room = activeLive.find((item) => item.room === id);
+    return {
+      id,
+      name: room?.name ?? `${WARBOTS_MAP_NAMES[map] ?? map} (${mode})`,
+      map,
+      mapName: WARBOTS_MAP_NAMES[map] ?? map,
+      mode: room?.mode ?? mode,
+      game: 'warbots',
+      playerCount: room?.clients ?? 0,
+      botCount: room ? room.bots : 6,
+      capacity: room?.maxClients ?? 24,
+      roomState: room?.roomState ?? 'open',
+      isDefault: true,
+    };
+  });
+
+  const defaultIds = new Set(defaults.map((d) => d.id));
+  const custom: WarBotsRoomDirectoryEntry[] = activeLive
+    .filter((room) => !defaultIds.has(room.room))
+    .map((room) => ({
+      id: room.room,
+      name: room.name,
+      map: room.map,
+      mapName: WARBOTS_MAP_NAMES[room.map] ?? room.map,
+      mode: room.mode,
+      game: 'warbots',
+      playerCount: room.clients,
+      botCount: room.bots,
+      capacity: room.maxClients,
+      roomState: room.roomState,
+      isDefault: false,
+    }));
+
+  const rooms = [...defaults, ...custom].sort((a, b) => b.playerCount - a.playerCount || a.name.localeCompare(b.name));
+  return {
+    game: 'warbots',
+    online_players: activeLive.reduce((sum, room) => sum + room.clients, 0),
+    rooms,
+  };
+}

@@ -23,13 +23,13 @@ export function buildRoomDirectory(live: Awaited<ReturnType<typeof listLiveBattl
   const defaults = PLAYABLE_MAPS.map(map => {
     const id = `${map}-public`;
     const room = live.find(item => item.room === id);
-    return { id, name: room?.name ?? 'Public Conquest', map, mapName: OFFICIAL_MAP_NAMES[map], mode: 'CONQUEST', playerCount: room?.clients ?? 0,
+    return { id, name: room?.name ?? 'Public Conquest', map, mapName: OFFICIAL_MAP_NAMES[map], mode: 'CONQUEST', game: 'warbase' as const, playerCount: room?.clients ?? 0,
       botCount: room?.bots ?? 0, capacity: 64, timeOfDay: room?.timeOfDay ?? 'dusk' };
   });
   const custom = live.filter(room => !PLAYABLE_MAPS.some(map => room.room === `${map}-public`)).map(room => ({
-    id: room.room, name: room.name, map: room.map, mapName: OFFICIAL_MAP_NAMES[room.map], mode: room.mode, playerCount: room.clients,
+    id: room.room, name: room.name, map: room.map, mapName: OFFICIAL_MAP_NAMES[room.map], mode: room.mode, game: 'warbase' as const, playerCount: room.clients,
     botCount: room.bots, capacity: room.maxClients, timeOfDay: room.timeOfDay,
   }));
   const rooms = [...defaults, ...custom].sort((a, b) => b.playerCount - a.playerCount || a.name.localeCompare(b.name));
-  return { online_players: live.reduce((sum, room) => sum + room.clients, 0), rooms };
+  return { game: 'warbase' as const, online_players: live.reduce((sum, room) => sum + room.clients, 0), rooms };
 }

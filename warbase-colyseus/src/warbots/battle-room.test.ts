@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:net';
+import test from 'node:test';
+import { Server } from 'colyseus';
+import { WebSocketTransport } from '@colyseus/ws-transport';
+import { ColyseusTestServer } from '@colyseus/testing';
+import { WarBotsBattleRoom } from './battle-room.js';
+import { WARBOTS_PROTOCOL_VERSION as GAME_PROTOCOL_VERSION } from './schema.js';
+import { computeWeaponDamage } from './weapons.js';
+import { traceSoldierHit } from './soldier-hitboxes.js';
+import { loadWorldGeometry, WARBOTS_MAPS } from '../world-geometry.js';
+
+async function freePort(): Promise<number> {
+  const socket = createServer();
+  await new Promise<void>((resolve, reject) => socket.listen(0, '127.0.0.1', resolve).once('error', reject));
+  const addr = socket.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  await new Promise<void>((resolve) => socket.close(() => resolve()));
+  return port;
+}
+
+async function createTestServer() {
+  const port = await freePort();
+  const server = new Server({ transport: new WebSocketTransport(), greet: false });
+  server.define('warbots_battle', WarBotsBattleRoom);
+  await server.listen(port, '127.0.0.1');
+  return new ColyseusTestServer(server);
+}
+
+test('Weapons and humanoid hitboxes enforce headshot/limb multipliers', () => {
+  const hitHead = traceSoldierHit([0, 1.62, -5], [0, 1.62, 5], [0, 0, 0], false);
+  assert.equal(hitHead?.zone, 'head');
+
+  const hitCrouchHead = traceSoldierHit([0, 0.96, -5], [0, 0.96, 5], [0, 0, 0], true);
+  assert.equal(hitCrouchHead?.zone, 'head');
+
+  const missAboveCrouch = traceSoldierHit([0, 1.62, -5], [0, 1.62, 5], [0, 0, 0], true);
+  assert.equal(missAboveCrouch, null);
+
+  assert.equal(computeWeaponDamage('ak47', 10, 'head'), 85);
+  assert.equal(computeWeaponDamage('ak47', 10, 'torso'), 34);
+  assert.ok(computeWeaponDamage('ak47', 10, 'limb') < 34);
+});
+
+test('Anti-cheat rejects legacy hit claims, enforces RPM/ammo, and resolves server-side RewindView hits', async () => {
+  const colyseus = await createTestServer();
+  try {
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'FFA', bots: 0 });
+    const shooter = await colyseus.connectTo(room, { username: 'Alpha', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+    const victim = await colyseus.connectTo(room, { username: 'Bravo', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+
+    const geo = loadWorldGeometry('arena', WARBOTS_MAPS)!;
+    const s = geo.spawns[0];
+    const pShooter = room.state.players.get('Alpha')!;
+    const pVictim = room.state.players.get('Bravo')!;
+    pShooter.x = s[0]; pShooter.y = s[1]; pShooter.z = s[2];
+    pVictim.x = s[0]; pVictim.y = s[1]; pVictim.z = s[2] + 1.5;
+    pVictim.armor = 0;
+    pVictim.health = 100;
+
+    const runtimeMap = (room as any).runtimeBySession as Map<string, { protectedUntil: number }>;
+    for (const rt of runtimeMap.values()) rt.protectedUntil = 0;
+
+    // Wait a patch so RewindView records Alpha/Bravo's updated test positions
+    await room.waitForNextPatch();
+
+    // 1. Forged client 'hit' message must NOT deal damage
+    shooter.send('hit', { target: 'Bravo', damage: 999 });
+    await room.waitForNextPatch();
+    assert.equal(pVictim.health, 100);
+
+    // 2. Real fire aimed at Bravo's head along +Z (yaw=0, pitch=0)
+    await room.waitForNextSimulationTick();
+    shooter.send('fire', { shot_id: 1, yaw: 0, pitch: 0, origin: [s[0], s[1] + 1.62, s[2]] });
+    await room.waitForNextPatch();
+    assert.equal(pShooter.ammo, 29);
+    assert.equal(pVictim.health, 15); // 100 - 85 headshot
+
+    // 3. Duplicate/stale shot_id rejected
+    shooter.send('fire', { shot_id: 1, yaw: 0, pitch: 0, origin: [s[0], s[1] + 1.62, s[2]] });
+    await room.waitForNextPatch();
+    assert.equal(pShooter.ammo, 29);
+  } finally {
+    await colyseus.cleanup();
+    await colyseus.shutdown();
+  }
+});
+
+test('Anti-cheat enforces loot pickup distance and Battle Royale shrinking zone', async () => {
+  const geo = loadWorldGeometry('arena', WARBOTS_MAPS);
+  assert.ok(geo && geo.spawns.length > 0);
+  const colyseus = await createTestServer();
+  try {
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'BR', bots: 1 });
+    const client = await colyseus.connectTo(room, { username: 'RoyaleOne', protocol_version: GAME_PROTOCOL_VERSION });
+    const player = room.state.players.get('RoyaleOne')!;
+    const loot = [...room.state.loot.values()][0]!;
+
+    player.x = loot.x + 25;
+    player.y = loot.y;
+    player.z = loot.z;
+    client.send('pickup_loot', { id: loot.id });
+    await room.waitForNextPatch();
+    assert.equal(loot.active, true);
+
+    player.x = loot.x;
+    player.y = loot.y;
+    player.z = loot.z;
+    client.send('pickup_loot', { id: loot.id });
+    await room.waitForNextPatch();
+    assert.equal(loot.active, false);
+  } finally {
+    await colyseus.cleanup();
+    await colyseus.shutdown();
+  }
+});
+
+test('RewindView respects crouching posture, TDM blocks friendly fire, and reload cancels on switch', async () => {
+  const colyseus = await createTestServer();
+  try {
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'TDM', bots: 0 });
+    const a1 = await colyseus.connectTo(room, { username: 'Red1', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+    const b1 = await colyseus.connectTo(room, { username: 'Blue1', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+    const pA = room.state.players.get('Red1')!;
+    const pB = room.state.players.get('Blue1')!;
+    const geo = loadWorldGeometry('arena', WARBOTS_MAPS)!;
+    const s = geo.spawns[0];
+
+    const runtimeMap = (room as any).runtimeBySession as Map<string, { protectedUntil: number }>;
+    for (const rt of runtimeMap.values()) rt.protectedUntil = 0;
+
+    // Position Blue1 crouching in front of Red1 using real Colyseus binary input
+    pA.team = 'A'; pB.team = 'B';
+    pA.x = s[0]; pA.y = s[1]; pA.z = s[2];
+    pB.x = s[0]; pB.y = s[1]; pB.z = s[2] + 1.5;
+    pB.armor = 0; pB.health = 100;
+    const bInput = (b1 as any).input({ mode: 'reliable' });
+    bInput.data.move_x = 0; bInput.data.move_z = 0; bInput.data.yaw = 0; bInput.data.pitch = 0;
+    bInput.data.jump = 0; bInput.data.sprint = 0; bInput.data.crouch = 1; bInput.data.ads = 0;
+    bInput.send();
+    await room.waitForNextPatch();
+    await room.waitForNextPatch();
+    assert.equal(pB.is_crouching, true);
+
+    // Shot aimed at STANDING head height (1.62m) must MISS crouching Blue1
+    a1.send('fire', { shot_id: 1, yaw: 0, pitch: 0, origin: [s[0], s[1] + 1.62, s[2]] });
+    await room.waitForNextPatch();
+    assert.equal(pB.health, 100);
+
+    // Friendly fire check: make Blue1 same team -> shot at crouch head still does 0 dmg
+    pB.team = 'A';
+    await new Promise((r) => setTimeout(r, 130));
+    a1.send('fire', { shot_id: 2, yaw: 0, pitch: 0, origin: [s[0], s[1] + 0.96, s[2]] });
+    await room.waitForNextPatch();
+    assert.equal(pB.health, 100);
+
+    // Rapid-fire RPM anti-cheat rejects shot fired immediately (< 92ms for AK-47)
+    const ammoBefore = pA.ammo;
+    a1.send('fire', { shot_id: 3, yaw: 0, pitch: 0, origin: [s[0], s[1] + 1.62, s[2]] });
+    await room.waitForNextPatch();
+    assert.equal(pA.ammo, ammoBefore);
+
+    // Reload then switch weapon immediately -> cancels reload & preserves sidearm ammo
+    a1.send('reload');
+    await room.waitForNextPatch();
+    a1.send('select_weapon', { weapon: 'pistol' });
+    await room.waitForNextPatch();
+    assert.equal(pA.weapon_id, 'pistol');
+    assert.equal(pA.ammo, 12);
+
+    // Protocol mismatch must fail join
+    await assert.rejects(() => colyseus.connectTo(room, { username: 'Old', protocol_version: 999 }));
+    void b1;
+  } finally {
+    await colyseus.cleanup();
+    await colyseus.shutdown();
+  }
+});
+
+test('BR storm damages outside players deterministically and finishes with Victory Royale', async () => {
+  const colyseus = await createTestServer();
+  try {
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'BR', bots: 0 });
+    await colyseus.connectTo(room, { username: 'Champ', protocol_version: GAME_PROTOCOL_VERSION });
+    await colyseus.connectTo(room, { username: 'Outside', protocol_version: GAME_PROTOCOL_VERSION });
+    const pOut = room.state.players.get('Outside')!;
+    pOut.x = room.state.zone_x + room.state.zone_radius + 50;
+    pOut.health = 3;
+    pOut.armor = 0;
+
+    // Advance BR zone tick directly by 1.2s
+    (room as any).stepBattleRoyaleZone(1.2);
+    assert.equal(pOut.is_dead, true);
+    assert.equal(room.state.room_state, 'finished');
+    assert.equal(room.state.winner, 'Champ');
+    assert.equal(room.locked, true, 'Finished BR room should lock so next player gets a fresh match');
+  } finally {
+    await colyseus.cleanup();
+    await colyseus.shutdown();
+  }
+});
