@@ -5,8 +5,8 @@ import { capsuleTriangle, type CapsuleContact } from './capsule-contact.js';
 // These IDs exactly match MainMenu.PLAYABLE_MAPS in the Godot client. Keep the
 // list explicit so unsupported maps fail closed instead of receiving fake floors.
 export const PLAYABLE_MAPS = Object.freeze(['football', 'industrial', 'canyon', 'military_base', 'cosmodrome', 'dam', 'skyline'] as const);
-export const WARBOTS_MAPS = Object.freeze(['arena', 'industrial', 'football', 'canyon', 'military_base'] as const);
-export const ALL_SUPPORTED_MAPS = Object.freeze(['arena', 'football', 'industrial', 'canyon', 'military_base', 'cosmodrome', 'dam', 'skyline'] as const);
+export const WARBOTS_MAPS = PLAYABLE_MAPS;
+export const ALL_SUPPORTED_MAPS = PLAYABLE_MAPS;
 export type PlayableMap = typeof PLAYABLE_MAPS[number];
 export type WarBotsMap = typeof WARBOTS_MAPS[number];
 export type SupportedMap = typeof ALL_SUPPORTED_MAPS[number];

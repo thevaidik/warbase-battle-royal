@@ -279,8 +279,8 @@ export class HumanoidBotDirector {
   private readonly velScratch: MutableVec3 = [0, 0, 0];
   private readonly nearestIndices = new Int32Array(8);
   private readonly nearestDistances = new Float64Array(8);
-  private readonly coverIndices = new Int32Array(16);
-  private readonly coverDistances = new Float64Array(16);
+  private readonly coverIndices = new Int32Array(32);
+  private readonly coverDistances = new Float64Array(32);
   private readonly moveInputScratch: HumanoidMoveInput = {
     move_x: 0,
     move_z: 0,
@@ -911,11 +911,18 @@ export class HumanoidBotDirector {
 
   private findTacticalCover(botEye: Vec3, threatEye: Vec3, nodes: readonly NavNode[]): Vec3 | undefined {
     if (nodes.length === 0) return undefined;
+    const awayX = botEye[0] - threatEye[0];
+    const awayZ = botEye[2] - threatEye[2];
+    const threatDist = Math.max(1, Math.hypot(awayX, awayZ));
+    const minAwayDot = -threatDist * 2.5;
     let count = 0;
     for (let i = 0; i < nodes.length; i++) {
-      const dSq = distSq3(botEye, nodes[i].position);
-      if (dSq >= 6 && dSq <= 256) {
-        count = insertNearestCandidate(this.coverIndices, this.coverDistances, count, 16, i, dSq);
+      const n = nodes[i].position;
+      if (Math.abs(n[1] - (botEye[1] - 1.4)) > 4.5) continue;
+      if ((n[0] - botEye[0]) * awayX + (n[2] - botEye[2]) * awayZ < minAwayDot) continue;
+      const dSq = distSq3(botEye, n);
+      if (dSq >= 5 && dSq <= 324) {
+        count = insertNearestCandidate(this.coverIndices, this.coverDistances, count, 32, i, dSq);
       }
     }
     let best: Vec3 | undefined;

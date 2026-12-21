@@ -45,11 +45,11 @@ test('Weapons and humanoid hitboxes enforce headshot/limb multipliers', () => {
 test('Anti-cheat rejects legacy hit claims, enforces RPM/ammo, and resolves server-side RewindView hits', async () => {
   const colyseus = await createTestServer();
   try {
-    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'FFA', bots: 0 });
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'FFA', bots: 0 });
     const shooter = await colyseus.connectTo(room, { username: 'Alpha', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
     const victim = await colyseus.connectTo(room, { username: 'Bravo', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
 
-    const geo = loadWorldGeometry('arena', WARBOTS_MAPS)!;
+    const geo = loadWorldGeometry('cosmodrome', WARBOTS_MAPS)!;
     const s = geo.spawns[0];
     const pShooter = room.state.players.get('Alpha')!;
     const pVictim = room.state.players.get('Bravo')!;
@@ -87,11 +87,11 @@ test('Anti-cheat rejects legacy hit claims, enforces RPM/ammo, and resolves serv
 });
 
 test('Battle Royale keeps ground free of loot crates (matching WarBase) and rejects bogus loot pickups', async () => {
-  const geo = loadWorldGeometry('arena', WARBOTS_MAPS);
+  const geo = loadWorldGeometry('cosmodrome', WARBOTS_MAPS);
   assert.ok(geo && geo.spawns.length > 0);
   const colyseus = await createTestServer();
   try {
-    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'BR', bots: 1 });
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'BR', bots: 1 });
     const client = await colyseus.connectTo(room, { username: 'RoyaleOne', protocol_version: GAME_PROTOCOL_VERSION });
     const player = room.state.players.get('RoyaleOne')!;
     assert.equal(room.state.loot.size, 0);
@@ -109,12 +109,12 @@ test('Battle Royale keeps ground free of loot crates (matching WarBase) and reje
 test('RewindView respects crouching posture, TDM blocks friendly fire, and reload cancels on switch', async () => {
   const colyseus = await createTestServer();
   try {
-    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'TDM', bots: 0 });
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'TDM', bots: 0 });
     const a1 = await colyseus.connectTo(room, { username: 'Red1', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
     const b1 = await colyseus.connectTo(room, { username: 'Blue1', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
     const pA = room.state.players.get('Red1')!;
     const pB = room.state.players.get('Blue1')!;
-    const geo = loadWorldGeometry('arena', WARBOTS_MAPS)!;
+    const geo = loadWorldGeometry('cosmodrome', WARBOTS_MAPS)!;
     const s = geo.spawns[0];
 
     const runtimeMap = (room as any).runtimeBySession as Map<string, { protectedUntil: number }>;
@@ -171,7 +171,7 @@ test('RewindView respects crouching posture, TDM blocks friendly fire, and reloa
 test('BR storm damages outside players deterministically and finishes with Victory Royale', async () => {
   const colyseus = await createTestServer();
   try {
-    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'arena', mode: 'BR', bots: 0 });
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'BR', bots: 0 });
     await colyseus.connectTo(room, { username: 'Champ', protocol_version: GAME_PROTOCOL_VERSION });
     await colyseus.connectTo(room, { username: 'Outside', protocol_version: GAME_PROTOCOL_VERSION });
     const pOut = room.state.players.get('Outside')!;

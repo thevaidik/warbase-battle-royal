@@ -33,7 +33,7 @@ test('buildWarBotsRoomDirectory includes all playable maps plus live custom room
       id: 'r3',
       room: 'custom-dead0000',
       name: 'Finished BR',
-      map: 'arena',
+      map: 'cosmodrome',
       mode: 'BR',
       game: 'warbots',
       clients: 1,

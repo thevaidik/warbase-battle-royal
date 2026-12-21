@@ -172,9 +172,12 @@ gameServer
 
     const seedWarBotsRooms = [
       { game: 'warbots', room: 'br-industrial', name: 'Industrial Zone (BR)', map: 'industrial', mode: 'BR', bots: 6 },
-      { game: 'warbots', room: 'tdm-arena', name: 'Arena (TDM)', map: 'arena', mode: 'TDM', bots: 6 },
+      { game: 'warbots', room: 'tdm-football', name: 'Football Stadium (TDM)', map: 'football', mode: 'TDM', bots: 6 },
       { game: 'warbots', room: 'ffa-canyon', name: "Devil's Canyon (FFA)", map: 'canyon', mode: 'FFA', bots: 6 },
       { game: 'warbots', room: 'conquest-military_base', name: 'Military Base (CONQUEST)', map: 'military_base', mode: 'CONQUEST', bots: 6 },
+      { game: 'warbots', room: 'tdm-cosmodrome', name: 'Titan Cosmodrome (TDM)', map: 'cosmodrome', mode: 'TDM', bots: 6 },
+      { game: 'warbots', room: 'conquest-dam', name: 'Black Rock Dam (CONQUEST)', map: 'dam', mode: 'CONQUEST', bots: 6 },
+      { game: 'warbots', room: 'tdm-skyline', name: 'Neo Skyline (TDM)', map: 'skyline', mode: 'TDM', bots: 6 },
     ];
     for (const seed of seedWarBotsRooms) {
       try {

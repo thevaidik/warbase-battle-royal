@@ -3,11 +3,13 @@ import { WARBOTS_MAPS } from '../world-geometry.js';
 import { sortDirectoryEntries, sumOnlinePlayers } from '../shared/room-directory-helpers.js';
 
 export const WARBOTS_MAP_NAMES: Record<string, string> = {
-  industrial: 'Industrial Zone',
-  arena: 'Arena',
-  canyon: "Devil's Canyon",
   football: 'Football Stadium',
+  industrial: 'Industrial Zone',
+  canyon: "Devil's Canyon",
   military_base: 'Military Base',
+  cosmodrome: 'Titan Cosmodrome',
+  dam: 'Black Rock Dam',
+  skyline: 'Neo Skyline',
 };
 
 export interface LiveWarBotsRoom {
@@ -65,7 +67,14 @@ export function buildWarBotsRoomDirectory(
   const defaultIds = new Set<string>();
 
   const defaults: WarBotsRoomDirectoryEntry[] = WARBOTS_MAPS.map((map) => {
-    const mode = map === 'arena' ? 'TDM' : map === 'canyon' ? 'FFA' : map === 'military_base' ? 'CONQUEST' : 'BR';
+    const mode =
+      map === 'football' || map === 'cosmodrome' || map === 'skyline'
+        ? 'TDM'
+        : map === 'canyon'
+          ? 'FFA'
+          : map === 'military_base' || map === 'dam'
+            ? 'CONQUEST'
+            : 'BR';
     const id = `${mode.toLowerCase()}-${map}`;
     defaultIds.add(id);
     const room = byRoomId.get(id);

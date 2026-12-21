@@ -26,6 +26,8 @@ async function freePort(): Promise<number> {
 
 test('WorldGeometry enforces strict WarBase vs WarBots map tag boundaries', () => {
   assert.equal(loadWorldGeometry('arena'), null);
+  assert.equal(loadWorldGeometry('arena', WARBOTS_MAPS), null);
+  assert.deepEqual(WARBOTS_MAPS, PLAYABLE_MAPS);
   for (const map of WARBOTS_MAPS) {
     const geo = loadWorldGeometry(map, WARBOTS_MAPS);
     assert.ok(geo, `Expected WarBots geometry for ${map}`);
@@ -100,7 +102,7 @@ test('Regression lock: LobbyRoom and HTTP /api/rooms keep WarBase and WarBots st
   // Anonymous rejected
   const anonymous = new Client(baseHttp);
   await assert.rejects(
-    anonymous.joinOrCreate('warbots_battle', { protocol_version: WARBOTS_PROTOCOL_VERSION, username: 'Anon', map: 'arena', mode: 'CONQUEST', room: 'iso-conq' }),
+    anonymous.joinOrCreate('warbots_battle', { protocol_version: WARBOTS_PROTOCOL_VERSION, username: 'Anon', map: 'football', mode: 'CONQUEST', room: 'iso-conq' }),
   );
 
   // Signed clients join one WarBase room and one WarBots Conquest room concurrently
@@ -157,7 +159,7 @@ test('Regression lock: LobbyRoom and HTTP /api/rooms keep WarBase and WarBots st
   const badProto = new Client(baseHttp);
   badProto.auth.token = token;
   await assert.rejects(
-    badProto.joinOrCreate('warbots_battle', { protocol_version: GAME_PROTOCOL_VERSION, username: 'WrongGame', map: 'arena', mode: 'TDM', room: 'wrong' }),
+    badProto.joinOrCreate('warbots_battle', { protocol_version: GAME_PROTOCOL_VERSION, username: 'WrongGame', map: 'football', mode: 'TDM', room: 'wrong' }),
   );
 
   // Verify WarBots Conquest room actually initialized 4 objectives (A, B, C, D) and 500 tickets
