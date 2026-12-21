@@ -21,6 +21,7 @@ export interface BotActor {
   is_dead: boolean;
   is_crouching: boolean;
   is_bot: boolean;
+  driving_vehicle?: string;
   weapon_id: string;
   ammo: number;
   reserve_ammo: number;
@@ -432,6 +433,7 @@ export class HumanoidBotDirector {
     now: number,
     onShot: (shot: BotShotEvent) => void,
     objectives?: ReadonlyArray<{ x: number; y: number; z: number; owner: string; capturing_team: string }>,
+    vehicleBlocked?: (pos: Vec3) => boolean,
   ): void {
     if (!Number.isFinite(dt) || dt <= 0 || !Number.isFinite(now)) return;
     const safeRadius = Math.max(6, zoneRadius - 4);
@@ -486,7 +488,7 @@ export class HumanoidBotDirector {
 
       // 3. Tactical Brain + Route Planning
       if (now >= brain.planAt) {
-        this.planTactics(bot, brain, mode, nodes, zoneCenter, outsideSafeZone, target, isReloading, now, objectives);
+        this.planTactics(bot, brain, mode, nodes, zoneCenter, outsideSafeZone, target, isReloading, now, objectives, vehicleBlocked);
       }
 
       // 4. Locomotion, Crouch-Cover, Aim & Combat Fire
@@ -757,13 +759,14 @@ export class HumanoidBotDirector {
     isReloading: boolean,
     now: number,
     objectives?: ReadonlyArray<{ x: number; y: number; z: number; owner: string; capturing_team: string }>,
+    vehicleBlocked?: (pos: Vec3) => boolean,
   ): void {
     brain.planAt = now + 550 + Math.floor(Math.random() * 250);
 
     if (outsideSafeZone) {
       brain.state = 'PATROL';
       brain.patrolTarget = [zoneCenter[0], bot.y, zoneCenter[1]];
-      this.computeRoute(bot, brain, nodes, brain.patrolTarget);
+      this.computeRoute(bot, brain, nodes, brain.patrolTarget, vehicleBlocked);
       return;
     }
 
@@ -795,7 +798,7 @@ export class HumanoidBotDirector {
           const len = Math.max(1, Math.hypot(awayX, awayZ));
           brain.patrolTarget = [bot.x + (awayX / len) * 9, bot.y, bot.z + (awayZ / len) * 9];
         }
-        this.computeRoute(bot, brain, nodes, brain.patrolTarget);
+        this.computeRoute(bot, brain, nodes, brain.patrolTarget, vehicleBlocked);
         return;
       }
       brain.coverPoint = undefined;
@@ -806,7 +809,7 @@ export class HumanoidBotDirector {
       // Enemy recently broke LOS -> search / hunt to lastKnown
       brain.state = 'SEARCH';
       brain.patrolTarget = [brain.lastKnown[0], brain.lastKnown[1], brain.lastKnown[2]];
-      this.computeRoute(bot, brain, nodes, brain.patrolTarget);
+      this.computeRoute(bot, brain, nodes, brain.patrolTarget, vehicleBlocked);
       return;
     }
 
@@ -819,11 +822,11 @@ export class HumanoidBotDirector {
         ? this.pickObjectiveWaypoint(bot.team, brain.role, objectives, bot.x, bot.z)
         : this.pickWaypoint(bot.x, bot.z);
       brain.repathAt = now + 4000 + Math.random() * 2500;
-      this.computeRoute(bot, brain, nodes, brain.patrolTarget);
+      this.computeRoute(bot, brain, nodes, brain.patrolTarget, vehicleBlocked);
     }
   }
 
-  private computeRoute(bot: BotActor, brain: BotBrainState, nodes: readonly NavNode[], goal: Vec3): void {
+  private computeRoute(bot: BotActor, brain: BotBrainState, nodes: readonly NavNode[], goal: Vec3, vehicleBlocked?: (pos: Vec3) => boolean): void {
     if (nodes.length === 0) {
       brain.path = [];
       brain.waypoint = 0;
@@ -836,7 +839,7 @@ export class HumanoidBotDirector {
       brain.waypoint = 0;
       return;
     }
-    brain.path = this.findAStarPath(nodes, start, end);
+    brain.path = this.findAStarPath(nodes, start, end, vehicleBlocked);
     brain.waypoint = Math.min(1, brain.path.length);
   }
 
@@ -875,7 +878,7 @@ export class HumanoidBotDirector {
     return count > 0 ? this.nearestIndices[0] : -1;
   }
 
-  private findAStarPath(nodes: readonly NavNode[], start: number, goal: number): number[] {
+  private findAStarPath(nodes: readonly NavNode[], start: number, goal: number, vehicleBlocked?: (pos: Vec3) => boolean): number[] {
     const frontier = new MinHeap();
     const cost = new Map<number, number>([[start, 0]]);
     const prev = new Map<number, number>([[start, -1]]);
@@ -894,6 +897,7 @@ export class HumanoidBotDirector {
       for (let i = 0; i < edges.length; i++) {
         const next = edges[i];
         const nextPos = nodes[next].position;
+        if (next !== goal && vehicleBlocked?.(nextPos)) continue;
         const candidate = cost.get(current)! + Math.sqrt(distSq3(curPos, nextPos));
         if (candidate < (cost.get(next) ?? Infinity)) {
           cost.set(next, candidate);
@@ -992,7 +996,7 @@ export class HumanoidBotDirector {
         return undefined;
       }
       const cached = players.get(brain.lastTarget);
-      if (cached && !cached.is_dead && !(isTeamMode && cached.team === bot.team)) {
+      if (cached && !cached.is_dead && !cached.driving_vehicle && !(isTeamMode && cached.team === bot.team)) {
         const dx = cached.x - bot.x;
         const dy = cached.y - bot.y;
         const dz = cached.z - bot.z;
@@ -1013,7 +1017,7 @@ export class HumanoidBotDirector {
     let bestScore = Infinity;
 
     for (const other of players.values()) {
-      if (other.username === bot.username || other.is_dead) continue;
+      if (other.username === bot.username || other.is_dead || other.driving_vehicle) continue;
       if (isTeamMode && other.team === bot.team) continue;
       const dx = other.x - bot.x;
       const dy = other.y - bot.y;

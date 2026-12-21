@@ -267,3 +267,101 @@ test('WarBots Conquest initializes objectives, captures flags, bleeds tickets, a
     await colyseus.shutdown();
   }
 });
+
+test('WarBots armored jeeps support seat entry, driving, roadkills, and explosive destruction', async () => {
+  const colyseus = await createTestServer();
+  try {
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'industrial', mode: 'TDM', bots: 0 });
+    const driverClient = await colyseus.connectTo(room, { username: 'Driver1', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+    const shooterClient = await colyseus.connectTo(room, { username: 'Shooter1', protocol_version: GAME_PROTOCOL_VERSION, primary: 'm2010' });
+    const victimClient = await colyseus.connectTo(room, { username: 'Victim1', protocol_version: GAME_PROTOCOL_VERSION, primary: 'ak47' });
+
+    const driver = room.state.players.get('Driver1')!;
+    const shooter = room.state.players.get('Shooter1')!;
+    const victim = room.state.players.get('Victim1')!;
+    shooter.team = 'B';
+    victim.team = 'B';
+    driver.team = 'A';
+
+    assert.equal(room.state.vehicles.size, 2);
+    const car = room.state.vehicles.get('CAR_0')!;
+    assert.equal(car.health, 1200);
+
+    // Must be close to enter
+    driver.x = car.x + 20;
+    driver.z = car.z;
+    driverClient.send('vehicle_seat', { id: 'CAR_0', enter: true });
+    await room.waitForNextPatch();
+    assert.equal(driver.driving_vehicle, '');
+
+    // Move next to car and enter
+    driver.x = car.x + 1.5;
+    driver.y = car.y;
+    driver.z = car.z;
+    driverClient.send('vehicle_seat', { id: 'CAR_0', enter: true });
+    await room.waitForNextPatch();
+    assert.equal(driver.driving_vehicle, 'CAR_0');
+    assert.equal(driver.vehicle_index, 0);
+    assert.equal(car.driver, 'Driver1');
+
+    // Gunfire while driving is blocked
+    const ammoWhileDriving = driver.ammo;
+    driverClient.send('fire', { shot_id: 1, yaw: 0, pitch: 0, origin: [driver.x, driver.y + 1.6, driver.z] });
+    await room.waitForNextPatch();
+    assert.equal(driver.ammo, ammoWhileDriving);
+
+    // Drive forward into Victim1 for roadkill via real Colyseus input stream
+    (room as any).runtimeBySession.get(victimClient.sessionId).protectedUntil = 0;
+    victim.x = car.x - Math.sin(car.yaw) * 4.5;
+    victim.y = car.y;
+    victim.z = car.z - Math.cos(car.yaw) * 4.5;
+    const startZ = car.z;
+    const driveInput = driverClient.input<any>({ mode: 'reliable' });
+    for (let i = 0; i < 45; i++) {
+      Object.assign(driveInput.data, {
+        move_x: 0, move_z: 0, yaw: 0, pitch: 0, jump: 0, sprint: 0, crouch: 0, ads: 0,
+        vehicle_throttle: 1, vehicle_steer: 0, vehicle_brake: 0, vehicle_gear: 2,
+        vehicle_index: 0, vehicle_generation: driver.vehicle_generation,
+      });
+      driveInput.send();
+      await new Promise((r) => setTimeout(r, 25));
+      if (victim.is_dead) break;
+    }
+    assert.ok(Math.abs(car.z - startZ) > 2.5, `Expected jeep to drive forward from ${startZ}, now ${car.z}`);
+    assert.equal(victim.is_dead, true, 'Expected high-speed jeep impact to eliminate enemy pedestrian');
+
+    // Exit seat cleanly
+    driverClient.send('vehicle_seat', { enter: false });
+    await room.waitForNextPatch();
+    assert.equal(driver.driving_vehicle, '');
+    assert.equal(driver.vehicle_index, -1);
+
+    // Re-enter and destroy jeep from enemy sniper fire -> kills driver too
+    driver.x = car.x;
+    driver.y = car.y;
+    driver.z = car.z;
+    driverClient.send('vehicle_seat', { id: 'CAR_0', enter: true });
+    await room.waitForNextPatch();
+    assert.equal(driver.driving_vehicle, 'CAR_0');
+
+    shooter.x = car.x;
+    shooter.y = car.y;
+    shooter.z = car.z - 12;
+    (room as any).vehicleSimulation.damage('CAR_0', 1150, Date.now());
+    const dx = car.x - shooter.x;
+    const dy = (car.y + 1.0) - (shooter.y + 1.62);
+    const dz = car.z - shooter.z;
+    const aimYaw = Math.atan2(dx, dz);
+    const aimPitch = Math.atan2(dy, Math.hypot(dx, dz));
+    shooterClient.send('fire', { shot_id: 1, yaw: aimYaw, pitch: aimPitch, origin: [shooter.x, shooter.y + 1.62, shooter.z] });
+    await room.waitForNextPatch();
+
+    assert.equal(car.health, 0);
+    assert.equal(driver.is_dead, true, 'Expected exploding jeep to eliminate driver');
+    assert.equal(driver.driving_vehicle, '');
+    void shooterClient;
+  } finally {
+    await colyseus.cleanup();
+    await colyseus.shutdown();
+  }
+});

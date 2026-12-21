@@ -1,4 +1,5 @@
 import { MapSchema, Schema, defineTypes, schema, t } from '@colyseus/schema';
+import { VehicleState } from '../schema.js';
 
 export const WARBOTS_PROTOCOL_VERSION = 1;
 export const PRESENTATION_VIEW_TAG = 1;
@@ -36,6 +37,9 @@ export class WarBotsPlayerState extends schema({
   ack_input_sequence: t.number().default(0).view(PRIVATE_VIEW_TAG),
   last_shot_id: t.number().default(0).view(PRIVATE_VIEW_TAG),
   alive_rank: t.number().default(0),
+  driving_vehicle: t.string().default(''),
+  vehicle_index: t.number().default(-1),
+  vehicle_generation: t.number().default(0),
 }, 'WarBotsPlayerStateBase') {}
 
 export class LootItemState extends Schema {
@@ -120,6 +124,7 @@ export class WarBotsBattleState extends Schema {
   objectives = new MapSchema<WarBotsObjectiveState>();
   tickets_a = 500;
   tickets_b = 500;
+  vehicles = new MapSchema<VehicleState>();
 }
 defineTypes(WarBotsBattleState, {
   players: { map: WarBotsPlayerState },
@@ -145,4 +150,5 @@ defineTypes(WarBotsBattleState, {
   objectives: { map: WarBotsObjectiveState },
   tickets_a: 'number',
   tickets_b: 'number',
+  vehicles: { map: VehicleState },
 });

@@ -11,6 +11,8 @@ import {
   WarBotsPlayerState as PlayerState,
   WarBotsProjectileState as ProjectileState,
 } from './schema.js';
+import { VehicleState } from '../schema.js';
+import { inputIsFromStaleVehicleSeat, VehicleSimulation, type VehiclePlayer } from '../vehicle-simulation.js';
 import { awardConquestKill, createConquestState, stepConquest, type ConquestState } from '../conquest-simulation.js';
 import { createTraceOutput, loadWorldGeometry, WARBOTS_MAPS, type TraceOutput, type Vec3, type WorldGeometry } from '../world-geometry.js';
 import { traceSoldierHit, type HitZone } from './soldier-hitboxes.js';
@@ -34,6 +36,12 @@ class WarBotsMoveInput extends Schema {
   sprint = 0;
   crouch = 0;
   ads = 0;
+  vehicle_throttle = 0;
+  vehicle_steer = 0;
+  vehicle_brake = 0;
+  vehicle_gear = 1;
+  vehicle_index = -1;
+  vehicle_generation = 0;
 }
 defineTypes(WarBotsMoveInput, {
   move_x: 'float32',
@@ -44,6 +52,12 @@ defineTypes(WarBotsMoveInput, {
   sprint: 'number',
   crouch: 'number',
   ads: 'number',
+  vehicle_throttle: 'float32',
+  vehicle_steer: 'float32',
+  vehicle_brake: 'number',
+  vehicle_gear: 'number',
+  vehicle_index: 'number',
+  vehicle_generation: 'number',
 });
 
 export const MAX_PENDING_MOVEMENT_INPUTS = 10;
@@ -111,11 +125,19 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       sprint: [0, 1],
       crouch: [0, 1],
       ads: [0, 1],
+      vehicle_throttle: [-1, 1],
+      vehicle_steer: [-1, 1],
+      vehicle_brake: [0, 1],
+      vehicle_gear: [1, 2],
+      vehicle_index: [-1, 1000],
+      vehicle_generation: [0, Number.MAX_SAFE_INTEGER],
     },
   });
 
   private geometry!: WorldGeometry;
   private grenadeSim!: GrenadeSimulation;
+  private vehicleSimulation!: VehicleSimulation;
+  private vehicleStepCounter = 0;
   private botDirector!: HumanoidBotDirector;
   private brZone!: BrZoneControllerState;
   private conquestState?: ConquestState;
@@ -191,6 +213,8 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     this.rewind.attachAll(this.state.players, { fields: ['health', 'is_crouching'], mode: 'snapshot', interpolate: 'step' });
 
     this.grenadeSim = new GrenadeSimulation(this.geometry);
+    this.vehicleSimulation = new VehicleSimulation(this.geometry);
+    this.syncVehiclesToSchema();
     const botFill = Number.isFinite(Number(options?.bots)) ? Math.max(0, Math.min(16, Number(options.bots))) : 6;
     this.botDirector = new HumanoidBotDirector(this.geometry, botFill);
 
@@ -202,6 +226,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     this.onMessage('select_weapon', (client, raw) => this.handleSelectWeapon(client, raw));
     this.onMessage('grenade', (client, raw) => this.handleGrenade(client, raw));
     this.onMessage('pickup_loot', (client, raw) => this.handlePickupLoot(client, raw));
+    this.onMessage('vehicle_seat', (client, raw) => this.handleVehicleSeat(client, raw));
     this.onMessage('respawn', (client) => this.handleRespawn(client));
     this.onMessage('chat', (client, raw) => this.handleChat(client, raw));
     this.onMessage('ping', (client, raw) => client.send('pong', { ts: Number(raw?.ts ?? 0), server_ts: Date.now() }));
@@ -316,6 +341,11 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const rt = this.runtimeBySession.get(client.sessionId);
     if (rt) {
       rt.reloadTimer?.clear();
+      const leaving = this.state.players.get(rt.username);
+      if (leaving?.driving_vehicle) {
+        this.exitVehicle(leaving, true);
+        this.syncVehiclesToSchema();
+      }
       this.state.players.delete(rt.username);
       this.sessionByUsername.delete(rt.username);
       this.runtimeBySession.delete(client.sessionId);
@@ -361,6 +391,13 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       this.stepHumanInput(this.clients[i], dt, now);
     }
 
+    if (this.vehicleSimulation.needsStep) {
+      this.stepVehicles(dt, now);
+    }
+    if (this.vehicleSimulation.needsStep || ++this.vehicleStepCounter % 3 === 0) {
+      this.syncVehiclesToSchema();
+    }
+
     this.zoneCenterScratch[0] = this.state.zone_x;
     this.zoneCenterScratch[1] = this.state.zone_z;
     this.botDirector.step(
@@ -372,6 +409,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       now,
       (shot) => this.resolveBotShot(shot),
       this.conquestState?.objectives,
+      (at) => this.isPointBlockedByVehicle(at),
     );
 
     this.stepGrenades(dt);
@@ -411,11 +449,44 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       return;
     }
 
+    if (p.driving_vehicle) {
+      let latestDrive = queue.consumedCount;
+      const count = Math.max(1, stepsDue);
+      for (let i = 0; i < count; i++) {
+        const input = stepsDue > 0 ? queue.next() : queue.latest;
+        latestDrive = queue.consumedCount;
+        if (!input) continue;
+        this.vehicleSimulation.input(
+          p as unknown as VehiclePlayer,
+          {
+            throttle: clamp(input.vehicle_throttle ?? 0, -1, 1),
+            steer: clamp(input.vehicle_steer ?? 0, -1, 1),
+            brake: (input.vehicle_brake ?? 0) > 0.5,
+            gear: Number(input.vehicle_gear ?? 1) === 2 ? 2 : 1,
+            vehicleIndex: Math.trunc(Number(input.vehicle_index ?? -1)),
+            vehicleGeneration: Math.trunc(Number(input.vehicle_generation ?? 0)),
+          },
+          now,
+        );
+      }
+      p.ack_input_sequence = latestDrive;
+      rt.lastMovementAt = now;
+      return;
+    }
+
     let latestConsumed = queue.consumedCount;
     const totalSteps = Math.max(1, stepsDue);
     for (let i = 0; i < totalSteps; i++) {
-      const input = stepsDue > 0 ? queue.next() : queue.latest;
+      const rawInput = stepsDue > 0 ? queue.next() : queue.latest;
       latestConsumed = queue.consumedCount;
+      const input = rawInput && inputIsFromStaleVehicleSeat(
+        Number(rawInput.vehicle_index ?? -1),
+        Number(rawInput.vehicle_generation ?? 0),
+        p.vehicle_index,
+        p.vehicle_generation,
+      )
+        ? undefined
+        : rawInput;
 
       const yaw = clamp(input?.yaw ?? p.yaw, -Math.PI * 16, Math.PI * 16);
       const pitch = clamp(input?.pitch ?? p.pitch, -1.52, 1.52);
@@ -495,7 +566,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     if (!gameMessageLimiter.allow(`${this.roomId}:${client.sessionId}:fire`, 40, 1000)) return;
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
-    if (!rt || !p || p.is_dead || this.state.room_state === 'finished') return;
+    if (!rt || !p || p.is_dead || p.driving_vehicle || this.state.room_state === 'finished') return;
 
     const shotId = Number(raw?.shot_id ?? 0);
     if (!Number.isSafeInteger(shotId) || shotId <= p.last_shot_id) return;
@@ -544,7 +615,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     let bestZone: HitZone = 'torso';
 
     for (const other of this.state.players.values()) {
-      if (other.username === p.username || other.is_dead) continue;
+      if (other.username === p.username || other.is_dead || other.driving_vehicle) continue;
       if (this.isTeamMode() && other.team === p.team) continue;
       const rewoundHealth = Number(seen.value(other, 'health'));
       if (Number.isFinite(rewoundHealth) && rewoundHealth <= 0) continue;
@@ -568,14 +639,20 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
 
     this.geometry.traceInto(origin, endpoint, this.traceScratch);
     const wallAlong = this.traceScratch.hit ? this.traceScratch.fraction * weapon.range : Infinity;
+    const vehicleHit = this.vehicleSimulation.rayHit(origin, endpoint, p.username);
+    const vehicleAlong = vehicleHit ? vehicleHit.fraction * weapon.range : Infinity;
     let visualEnd: Vec3 = this.traceScratch.hit
       ? [this.traceScratch.point[0], this.traceScratch.point[1], this.traceScratch.point[2]]
       : endpoint;
 
-    if (bestTarget && bestAlong <= wallAlong) {
+    if (vehicleHit && vehicleAlong <= Math.min(wallAlong, bestAlong)) {
+      visualEnd = [origin[0] + dir[0] * vehicleAlong, origin[1] + dir[1] * vehicleAlong, origin[2] + dir[2] * vehicleAlong];
+      const dmg = computeWeaponDamage(p.weapon_id, vehicleAlong, 'torso');
+      this.applyVehicleDamage(p, vehicleHit.id, dmg, client);
+    } else if (bestTarget && bestAlong <= wallAlong) {
       const targetSid = this.sessionByUsername.get(bestTarget.username);
       const targetProtected = targetSid ? (this.runtimeBySession.get(targetSid)?.protectedUntil ?? 0) : 0;
-      if (now >= targetProtected) {
+      if (now >= targetProtected && !this.vehicleSimulation.blocksRay(origin, [origin[0] + dir[0] * bestAlong, origin[1] + dir[1] * bestAlong, origin[2] + dir[2] * bestAlong], p.username)) {
         visualEnd = [origin[0] + dir[0] * bestAlong, origin[1] + dir[1] * bestAlong, origin[2] + dir[2] * bestAlong];
         const dmg = computeWeaponDamage(p.weapon_id, bestAlong, bestZone);
         this.applyDamage(p, bestTarget, dmg, bestZone, client);
@@ -587,7 +664,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
 
   private resolveBotShot(shot: BotShotEvent): void {
     const shooter = this.state.players.get(shot.shooter);
-    if (!shooter || shooter.is_dead || this.state.room_state === 'finished') return;
+    if (!shooter || shooter.is_dead || shooter.driving_vehicle || this.state.room_state === 'finished') return;
 
     this.geometry.traceInto(shot.origin, shot.endpoint, this.traceScratch);
     const dx = shot.endpoint[0] - shot.origin[0];
@@ -603,7 +680,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     let bestAlong = Infinity;
     let bestZone: HitZone = 'torso';
     for (const other of this.state.players.values()) {
-      if (other.username === shooter.username || other.is_dead) continue;
+      if (other.username === shooter.username || other.is_dead || other.driving_vehicle) continue;
       if (this.isTeamMode() && other.team === shooter.team) continue;
       this.posScratch[0] = other.x;
       this.posScratch[1] = other.y;
@@ -617,7 +694,12 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
         bestZone = hit.zone;
       }
     }
-    if (bestTarget && bestAlong <= wallAlong) {
+    const vehicleHit = this.vehicleSimulation.rayHit(shot.origin, shot.endpoint, shooter.username);
+    const vehicleAlong = vehicleHit ? vehicleHit.fraction * range : Infinity;
+    if (vehicleHit && vehicleAlong <= Math.min(wallAlong, bestAlong)) {
+      const dmg = Math.max(1, Math.round(computeWeaponDamage(shot.weapon, vehicleAlong, 'torso') * 0.5));
+      this.applyVehicleDamage(shooter, vehicleHit.id, dmg);
+    } else if (bestTarget && bestAlong <= wallAlong) {
       const targetSession = this.sessionByUsername.get(bestTarget.username);
       const targetRt = targetSession ? this.runtimeBySession.get(targetSession) : undefined;
       if (!targetRt || Date.now() >= targetRt.protectedUntil) {
@@ -665,6 +747,9 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     if (target.is_bot) {
       this.botDirector.markDead(target.username, Date.now());
     } else if (targetSession) {
+      if (target.driving_vehicle) {
+        this.exitVehicle(target, true);
+      }
       const rt = this.runtimeBySession.get(targetSession);
       if (rt) {
         rt.spawnAt = Date.now() + 3000;
@@ -714,7 +799,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
     const weapon = p ? getWeapon(p.weapon_id) : undefined;
-    if (!rt || !p || !weapon || p.is_dead || this.state.room_state === 'finished') return;
+    if (!rt || !p || !weapon || p.is_dead || p.driving_vehicle || this.state.room_state === 'finished') return;
     if (p.ammo >= weapon.magazine || p.reserve_ammo <= 0 || Date.now() < rt.reloadUntil) return;
     const token = ++rt.reloadToken;
     const reloadingWeapon = p.weapon_id;
@@ -734,7 +819,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
     const nextId = String(raw?.weapon ?? '').trim();
-    if (!rt || !p || p.is_dead || this.state.room_state === 'finished') return;
+    if (!rt || !p || p.is_dead || p.driving_vehicle || this.state.room_state === 'finished') return;
     if (nextId !== p.primary_weapon && nextId !== p.secondary_weapon) return;
     if (nextId === p.weapon_id) return;
     const weapon = getWeapon(nextId);
@@ -752,7 +837,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   private handleGrenade(client: Client, raw: any): void {
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
-    if (!rt || !p || p.is_dead || p.grenades <= 0 || this.state.room_state === 'finished') return;
+    if (!rt || !p || p.is_dead || p.driving_vehicle || p.grenades <= 0 || this.state.room_state === 'finished') return;
     const kind: ThrowableKind = raw?.kind === 'impact' ? 'impact' : 'frag';
     const pos: Vec3 = [Number(raw?.pos?.[0]), Number(raw?.pos?.[1]), Number(raw?.pos?.[2])];
     const vel: Vec3 = [Number(raw?.vel?.[0]), Number(raw?.vel?.[1]), Number(raw?.vel?.[2])];
@@ -806,10 +891,16 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       const ownerSession = owner ? this.sessionByUsername.get(owner.username) : undefined;
       const ownerClient = ownerSession ? this.clientBySession.get(ownerSession) : undefined;
       for (const target of this.state.players.values()) {
-        if (target.is_dead) continue;
+        if (target.is_dead || target.driving_vehicle) continue;
         if (owner && target.username !== owner.username && this.isTeamMode() && target.team === owner.team) continue;
         const dmg = grenadeDamageAt(exp.kind, exp.position, [target.x, target.y + 0.9, target.z], this.geometry);
         if (dmg > 0) this.applyDamage(owner, target, dmg, 'blast', ownerClient);
+      }
+      for (const vehicle of this.vehicleSimulation.states.values()) {
+        if (vehicle.health <= 0) continue;
+        const center: Vec3 = [vehicle.pos[0], vehicle.pos[1] + 1, vehicle.pos[2]];
+        const dmg = grenadeDamageAt(exp.kind, exp.position, center, this.geometry);
+        if (dmg > 0) this.applyVehicleDamage(owner, vehicle.id, Math.round(dmg * 1.8), ownerClient);
       }
     }
   }
@@ -862,6 +953,8 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     p.health = 100;
     p.is_dead = false;
     p.is_crouching = false;
+    p.driving_vehicle = '';
+    p.vehicle_index = -1;
     rt.reloadToken++;
     rt.reloadTimer?.clear();
     rt.reloadUntil = 0;
@@ -985,5 +1078,142 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       roomState: this.state.room_state,
     });
     invalidateDirectoryCache('warbots');
+  }
+
+  private handleVehicleSeat(client: Client, raw: any): void {
+    if (this.state.room_state === 'finished') return;
+    const rt = this.runtimeBySession.get(client.sessionId);
+    const p = rt ? this.state.players.get(rt.username) : undefined;
+    if (!rt || !p || p.is_dead) return;
+
+    const wantExit = raw?.enter === false || Boolean(p.driving_vehicle);
+    if (wantExit) {
+      if (p.driving_vehicle) {
+        this.exitVehicle(p, false);
+        this.syncVehiclesToSchema();
+      }
+      return;
+    }
+
+    const requestedId = String(raw?.id ?? '').trim();
+    if (!requestedId) return;
+    if (this.vehicleSimulation.enter(p as unknown as VehiclePlayer, requestedId, Date.now())) {
+      p.is_crouching = false;
+      p.is_ads = false;
+      p.animation = 'drive';
+      p.animation_code = 5;
+      p.pose_time_ms = Date.now();
+      rt.reloadToken++;
+      rt.reloadTimer?.clear();
+      rt.reloadUntil = 0;
+      this.syncVehiclesToSchema();
+    }
+  }
+
+  private exitVehicle(player: PlayerState, force = false): void {
+    const vehicleId = player.driving_vehicle;
+    const exited = force
+      ? this.vehicleSimulation.forceExit(player as unknown as VehiclePlayer)
+      : this.vehicleSimulation.exit(player as unknown as VehiclePlayer);
+    if (!exited) return;
+    const exitedVehicle = this.vehicleSimulation.states.get(vehicleId);
+    player.vehicle_index = -1;
+    player.vehicle_generation = exitedVehicle?.driverGeneration ?? player.vehicle_generation + 1;
+    if (!player.is_dead) {
+      player.animation = 'idle';
+      player.animation_code = 0;
+      player.animation_time = 0;
+    }
+  }
+
+  private applyVehicleDamage(attacker: PlayerState | undefined, vehicleId: string, rawDamage: number, attackerClient?: Client): void {
+    if (this.state.room_state === 'finished' || rawDamage <= 0) return;
+    const vehicle = this.vehicleSimulation.states.get(vehicleId);
+    if (!vehicle) return;
+    if (attacker && this.isTeamMode() && vehicle.driver) {
+      const driver = this.state.players.get(vehicle.driver);
+      if (driver && driver.team === attacker.team && attacker.username !== driver.username) return;
+    }
+    const res = this.vehicleSimulation.damage(vehicleId, Math.trunc(rawDamage), Date.now());
+    if (!res) return;
+    attackerClient?.send('hit_confirmed', { target: vehicleId, damage: Math.trunc(rawDamage), zone: 'vehicle' });
+    if (res.destroyed) {
+      this.broadcast('explosion', { id: 0, pos: [vehicle.pos[0], vehicle.pos[1] + 0.8, vehicle.pos[2]], kind: 'vehicle' });
+      if (res.driver) {
+        const driver = this.state.players.get(res.driver);
+        if (driver && !driver.is_dead) {
+          this.applyDamage(attacker, driver, 999, 'blast', attackerClient);
+        }
+      }
+      this.syncVehiclesToSchema();
+    }
+  }
+
+  private stepVehicles(dt: number, nowMs: number): void {
+    const roadkills = this.vehicleSimulation.step(
+      dt,
+      nowMs,
+      this.state.players as unknown as Map<string, VehiclePlayer>,
+    );
+    for (const impact of this.vehicleSimulation.takeImpacts()) {
+      this.broadcast('vehicle_impact', impact);
+    }
+    for (const vehicle of this.vehicleSimulation.states.values()) {
+      const driver = this.state.players.get(vehicle.driver);
+      if (!driver) continue;
+      driver.vx = -Math.sin(vehicle.yaw) * vehicle.speed;
+      driver.vy = 0;
+      driver.vz = -Math.cos(vehicle.yaw) * vehicle.speed;
+      driver.yaw = vehicle.yaw;
+      driver.animation = 'drive';
+      driver.animation_code = 5;
+      if (Math.abs(vehicle.speed) > 0.01) driver.pose_time_ms = nowMs;
+    }
+    for (const rk of roadkills) {
+      const driver = this.state.players.get(rk.driver);
+      const target = this.state.players.get(rk.target);
+      if (!driver || !target || target.is_dead) continue;
+      if (this.isTeamMode() && driver.team === target.team) continue;
+      const targetSid = this.sessionByUsername.get(target.username);
+      if (targetSid && nowMs < (this.runtimeBySession.get(targetSid)?.protectedUntil ?? 0)) continue;
+      const driverSid = this.sessionByUsername.get(driver.username);
+      const driverClient = driverSid ? this.clientBySession.get(driverSid) : undefined;
+      this.applyDamage(driver, target, 999, 'torso', driverClient);
+    }
+  }
+
+  private syncVehiclesToSchema(): void {
+    const states = this.vehicleSimulation.states;
+    for (const id of [...this.state.vehicles.keys()]) {
+      if (!states.has(id)) this.state.vehicles.delete(id);
+    }
+    for (const [id, snapshot] of states) {
+      let v = this.state.vehicles.get(id);
+      if (!v) {
+        v = new VehicleState();
+        this.state.vehicles.set(id, v);
+      }
+      v.id = id;
+      v.x = snapshot.pos[0];
+      v.y = snapshot.pos[1];
+      v.z = snapshot.pos[2];
+      v.yaw = snapshot.yaw;
+      v.speed = snapshot.speed;
+      v.health = snapshot.health;
+      v.driver = snapshot.driver;
+      v.gear = snapshot.gear;
+      v.driver_generation = snapshot.driverGeneration;
+    }
+  }
+
+  private isPointBlockedByVehicle(at: Vec3): boolean {
+    for (const v of this.vehicleSimulation.states.values()) {
+      if (v.health <= 0) continue;
+      const dx = at[0] - v.pos[0];
+      const dy = at[1] - v.pos[1];
+      const dz = at[2] - v.pos[2];
+      if (Math.abs(dy) < 2.6 && dx * dx + dz * dz < 3.4 * 3.4) return true;
+    }
+    return false;
   }
 }
