@@ -9,7 +9,7 @@ Multiplayer combat platform powered by **Colyseus 0.18** (`Node 22` / `TypeScrip
 - `src/http/routes.ts` & `src/http/static-assets.ts` — Health, metrics, cached `/api/rooms`, `/api/maps`, `/api/admission`
 - **Shared Core:** `world-geometry.ts`, `capsule-contact.ts`, `grenade-simulation.ts`, `admission.ts`, `abuse-protection.ts`, `chat.ts`, `shared/room-directory-helpers.ts`
 - **WarBase (`battle`, protocol v16):** `battle-room.ts`, `vehicle-simulation.ts`, `drone-flight.ts`, `conquest-simulation.ts`, `bot-simulation.ts`
-- **WarBots (`warbots_battle`, protocol v1):** `warbots/{battle-room,bot-ai,br-zone,loot,humanoid-movement,soldier-hitboxes,weapons,room-directory,schema}.ts`
+- **WarBots (`warbots_battle`, protocol v1):** `warbots/{battle-room,bot-ai,humanoid-movement,soldier-hitboxes,weapons,room-directory,schema}.ts`
 
 ## Quick Start
 
@@ -22,5 +22,5 @@ npm start
 ```
 
 - **WarBase:** `GET /api/rooms` · `POST /api/rooms` (`CONQUEST` / `TDM` / `FFA`)
-- **WarBots:** `GET /api/rooms?game=warbots` · `POST /api/rooms` with `game: "warbots"` (`BR` / `TDM` / `FFA`)
+- **WarBots:** `GET /api/rooms?game=warbots` · `POST /api/rooms` with `game: "warbots"` (`CONQUEST` / `TDM` / `FFA`)
 - **Production Umbrel:** Deploy via `warbase-colyseus/deploy/compose.backend.yml`
