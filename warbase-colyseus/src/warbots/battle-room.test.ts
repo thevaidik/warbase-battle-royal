@@ -369,3 +369,56 @@ test('WarBots armored jeeps support seat entry, driving, roadkills, and explosiv
     await colyseus.shutdown();
   }
 });
+
+test('WarBots player gunfire hits and eliminates enemy bots cleanly (no idle CPU burn when empty)', async () => {
+  const colyseus = await createTestServer();
+  try {
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'CONQUEST', bots: 6 });
+    const timeBeforeIdle = room.state.match_time_s;
+    (room as any).stepSimulation(50);
+    assert.equal(room.state.match_time_s, timeBeforeIdle, 'Empty room must skip simulation work');
+
+    const shooterClient = await colyseus.connectTo(room, { username: 'Hunter', protocol_version: GAME_PROTOCOL_VERSION, primary: 'm2010' });
+    let hitCount = 0;
+    let elimCount = 0;
+    shooterClient.onMessage('hit_confirmed', () => { hitCount++; });
+    shooterClient.onMessage('elimination', () => { elimCount++; });
+
+    const shooter = room.state.players.get('Hunter')!;
+    let enemyBot: any;
+    for (const p of room.state.players.values()) {
+      if (p.is_bot && p.team !== shooter.team) {
+        enemyBot = p;
+        break;
+      }
+    }
+    assert.ok(enemyBot, 'Expected an enemy team bot to spawn');
+
+    const geo = loadWorldGeometry('cosmodrome', WARBOTS_MAPS)!;
+    const s = geo.spawns[0];
+    shooter.x = s[0]; shooter.y = s[1]; shooter.z = s[2];
+    enemyBot.x = s[0]; enemyBot.y = s[1]; enemyBot.z = s[2] + 8;
+    enemyBot.is_crouching = false;
+
+    await room.waitForNextPatch();
+    await room.waitForNextSimulationTick();
+
+    const origin: [number, number, number] = [shooter.x, shooter.y + 1.62, shooter.z];
+    const targetHeadY = enemyBot.y + 1.62;
+    const dx = enemyBot.x - origin[0];
+    const dy = targetHeadY - origin[1];
+    const dz = enemyBot.z - origin[2];
+    const yaw = Math.atan2(dx, dz);
+    const pitch = Math.asin(Math.max(-0.999, Math.min(0.999, dy / Math.hypot(dx, dy, dz))));
+
+    shooterClient.send('fire', { shot_id: 1, yaw, pitch, origin });
+    await room.waitForNextPatch();
+
+    assert.ok(hitCount >= 1, `Expected hit_confirmed against bot, got ${hitCount}`);
+    assert.equal(enemyBot.is_dead, true, `Expected M2010 headshot to kill enemy bot, health=${enemyBot.health}`);
+    assert.ok(elimCount >= 1, `Expected elimination broadcast, got ${elimCount}`);
+  } finally {
+    await colyseus.cleanup();
+    await colyseus.shutdown();
+  }
+});

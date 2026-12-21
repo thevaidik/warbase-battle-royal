@@ -284,6 +284,10 @@ export class BattleRoom extends Room<{ state: BattleState; input: MoveInput }> {
     let fixedTick = 0;
     let lastTickStartedAt = 0;
     this.setFixedTimestep((ctx) => {
+      // Skip idle simulation ticks when room has zero connected clients and zero active entities
+      if (this.clients.length === 0 && !this.botSimulation.hasBots && !this.vehicleSimulation.needsStep && !this.grenadeSimulation.hasGrenades && this.missiles.size === 0) {
+        return;
+      }
       const tickStartedAt = performance.now();
       const previousTickStartedAt = lastTickStartedAt;
       this.operations.tickCount++;

@@ -148,6 +148,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   private roomKey = '';
   private roomDisplayName = '';
   private botSyncAt = 0;
+  private botStepAccumDt = 0;
 
   // Reusable per-room scratch buffers (avoid allocating on 20 Hz simulation / hitscan)
   private readonly traceScratch: TraceOutput = createTraceOutput();
@@ -374,6 +375,11 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   }
 
   private stepSimulation(deltaMs: number): void {
+    // Sleep completely when zero human clients are connected so idle seeded rooms use ~0% CPU
+    if (this.clients.length === 0 && !this.vehicleSimulation.needsStep && this.grenadeSim.grenades.length === 0) {
+      return;
+    }
+
     const dt = Math.min(0.05, Math.max(0.001, deltaMs / 1000));
     const now = Date.now();
     this.state.match_time_s += dt;
@@ -387,33 +393,42 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       this.stepHumanInput(this.clients[i], dt, now);
     }
 
-    if (this.vehicleSimulation.needsStep) {
+    const vehChanged = this.vehicleSimulation.needsStep;
+    if (vehChanged) {
       this.stepVehicles(dt, now);
-    }
-    if (this.vehicleSimulation.needsStep || ++this.vehicleStepCounter % 3 === 0) {
+      this.syncVehiclesToSchema();
+    } else if (++this.vehicleStepCounter % 30 === 0) {
       this.syncVehiclesToSchema();
     }
 
-    this.zoneCenterScratch[0] = this.state.zone_x;
-    this.zoneCenterScratch[1] = this.state.zone_z;
-    this.botDirector.step(
-      this.state.players as unknown as Map<string, BotActor>,
-      this.roomMode,
-      this.zoneCenterScratch,
-      this.state.zone_radius,
-      dt,
-      now,
-      (shot) => this.resolveBotShot(shot),
-      this.conquestState?.objectives,
-      (at) => this.isPointBlockedByVehicle(at),
-    );
-
-    this.stepGrenades(dt);
-    if (this.roomMode === 'CONQUEST' && this.conquestState) {
-      stepConquest(this.conquestState, this.state.players.values(), dt);
-      this.syncConquestState();
+    // Bots + Conquest run at 20 Hz (matching patchRate) rather than 60 Hz, cutting active BVH/AI CPU by 3x
+    this.botStepAccumDt += dt;
+    if (this.botStepAccumDt >= 0.048) {
+      const botDt = Math.min(0.1, this.botStepAccumDt);
+      this.botStepAccumDt = 0;
+      this.zoneCenterScratch[0] = this.state.zone_x;
+      this.zoneCenterScratch[1] = this.state.zone_z;
+      this.botDirector.step(
+        this.state.players as unknown as Map<string, BotActor>,
+        this.roomMode,
+        this.zoneCenterScratch,
+        this.state.zone_radius,
+        botDt,
+        now,
+        (shot) => this.resolveBotShot(shot),
+        this.conquestState?.objectives,
+        (at) => this.isPointBlockedByVehicle(at),
+      );
+      if (this.roomMode === 'CONQUEST' && this.conquestState) {
+        stepConquest(this.conquestState, this.state.players.values(), botDt);
+        this.syncConquestState();
+      }
+      this.updateAliveCount();
     }
-    this.updateAliveCount();
+
+    if (this.grenadeSim.grenades.length > 0) {
+      this.stepGrenades(dt);
+    }
   }
 
   private stepHumanInput(client: Client, dt: number, now: number): void {
@@ -582,7 +597,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
         const dx = reqX - serverEye[0];
         const dy = reqY - serverEye[1];
         const dz = reqZ - serverEye[2];
-        if (dx * dx + dy * dy + dz * dz <= 0.85 * 0.85) {
+        if (dx * dx + dy * dy + dz * dz <= 1.25 * 1.25) {
           const candidate: Vec3 = [reqX, reqY, reqZ];
           if (!this.geometry.rayBlocked(serverEye, candidate)) origin = candidate;
         }
