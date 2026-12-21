@@ -47,10 +47,10 @@ export async function listLiveWarBotsRooms(): Promise<LiveWarBotsRoom[]> {
       id: room.roomId,
       room: String(room.metadata?.room ?? room.roomId),
       name: String(
-        room.metadata?.name ?? `${WARBOTS_MAP_NAMES[String(room.metadata?.map)] ?? room.metadata?.map} ${room.metadata?.mode ?? 'BR'}`,
+        room.metadata?.name ?? `${WARBOTS_MAP_NAMES[String(room.metadata?.map)] ?? room.metadata?.map} ${room.metadata?.mode ?? 'CONQUEST'}`,
       ),
       map: String(room.metadata?.map ?? 'industrial'),
-      mode: String(room.metadata?.mode ?? 'BR'),
+      mode: String(room.metadata?.mode ?? 'CONQUEST'),
       game: 'warbots' as const,
       clients: Number(room.clients ?? 0),
       bots: Number(room.metadata?.botCount ?? 0),
@@ -72,9 +72,7 @@ export function buildWarBotsRoomDirectory(
         ? 'TDM'
         : map === 'canyon'
           ? 'FFA'
-          : map === 'military_base' || map === 'dam'
-            ? 'CONQUEST'
-            : 'BR';
+          : 'CONQUEST';
     const id = `${mode.toLowerCase()}-${map}`;
     defaultIds.add(id);
     const room = byRoomId.get(id);

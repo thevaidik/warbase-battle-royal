@@ -25,7 +25,7 @@ function makeHuman(name: string, x: number, z: number, team = 'A'): BotActor {
   };
 }
 
-test('Bot director fills BR/TDM rosters cleanly and balances TDM teams', () => {
+test('Bot director fills FFA/TDM rosters cleanly and balances TDM teams', () => {
   const dir = new HumanoidBotDirector(createOpenArena(), 6);
   const players = new Map<string, BotActor>();
   players.set('Human1', makeHuman('Human1', 0, 0, 'A'));
@@ -40,28 +40,21 @@ test('Bot director fills BR/TDM rosters cleanly and balances TDM teams', () => {
   assert.ok(Math.abs(teamA - teamB) <= 1);
 });
 
-test('Bots sprint back into BR safe zone and fire only with unobstructed LOS', () => {
+test('Bots advance in FFA and fire only with unobstructed LOS', () => {
   const dir = new HumanoidBotDirector(createOpenArena(), 2);
   const players = new Map<string, BotActor>();
   const human = makeHuman('Target', 0, 12, 'A');
   players.set('Target', human);
 
-  const { joined } = dir.syncRoster(players, 'BR', 1000);
+  const { joined } = dir.syncRoster(players, 'FFA', 1000);
   assert.equal(joined.length, 1);
   const bot = joined[0];
   players.set(bot.username, bot);
 
-  // Place bot far outside safe zone -> should sprint toward center
-  bot.x = 50; bot.z = 0;
-  const shots: BotShotEvent[] = [];
-  dir.step(players, 'BR', [0, 0], 15, 0.05, 2500, (s) => shots.push(s));
-  assert.equal(bot.animation, 'sprint');
-  assert.ok(bot.x < 50, 'Bot should sprint back toward safe zone');
-
-  // Place bot inside safe zone facing target -> should fire
   bot.x = 0; bot.z = 0;
+  const shots: BotShotEvent[] = [];
   for (let i = 0; i < 10; i++) {
-    dir.step(players, 'BR', [0, 0], 40, 0.05, 3000 + i * 200, (s) => shots.push(s));
+    dir.step(players, 'FFA', [0, 0], 40, 0.05, 3000 + i * 200, (s) => shots.push(s));
   }
   assert.ok(shots.length >= 1, 'Expected bot to fire with clear LOS');
   assert.equal(shots[0].target, 'Target');

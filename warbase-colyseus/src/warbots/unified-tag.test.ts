@@ -47,10 +47,10 @@ test('Room directories isolate WarBase and WarBots entries cleanly by game tag',
   assert.ok(wbDir.rooms.every((r) => r.game === 'warbase' && PLAYABLE_MAPS.includes(r.map as any)));
 
   const wbtDir = buildWarBotsRoomDirectory([
-    { id: 'r2', room: 'br-industrial', name: 'Industrial Zone (BR)', map: 'industrial', mode: 'BR', game: 'warbots', clients: 2, bots: 6, maxClients: 24, roomState: 'active' },
+    { id: 'r2', room: 'conquest-industrial', name: 'Industrial Zone (CONQUEST)', map: 'industrial', mode: 'CONQUEST', game: 'warbots', clients: 2, bots: 6, maxClients: 24, roomState: 'active' },
   ]);
   assert.equal(wbtDir.game, 'warbots');
-  assert.ok(wbtDir.rooms.every((r) => r.game === 'warbots' && WARBOTS_MAPS.includes(r.map as any)));
+  assert.ok(wbtDir.rooms.every((r) => r.game === 'warbots' && WARBOTS_MAPS.includes(r.map as any) && r.mode !== 'BR'));
   assert.equal(wbtDir.rooms.some((r) => r.mode === 'CONQUEST'), true, 'WarBots directory must advertise Conquest');
   assert.equal(wbtDir.online_players, 2);
 });

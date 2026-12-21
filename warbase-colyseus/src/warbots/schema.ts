@@ -106,7 +106,7 @@ export class WarBotsBattleState extends Schema {
   grenade_projectiles = new MapSchema<WarBotsProjectileState>();
   protocol_version = WARBOTS_PROTOCOL_VERSION;
   map_name = 'industrial';
-  room_mode = 'BR';
+  room_mode = 'CONQUEST';
   room_state = 'active';
   winner = '';
   score_a = 0;

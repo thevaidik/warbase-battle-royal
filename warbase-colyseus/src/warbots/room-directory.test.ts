@@ -7,10 +7,10 @@ test('buildWarBotsRoomDirectory includes all playable maps plus live custom room
   const live: LiveBattleRoom[] = [
     {
       id: 'r1',
-      room: 'br-industrial',
-      name: 'Industrial Zone (BR)',
+      room: 'conquest-industrial',
+      name: 'Industrial Zone (CONQUEST)',
       map: 'industrial',
-      mode: 'BR',
+      mode: 'CONQUEST',
       game: 'warbots',
       clients: 3,
       bots: 3,
@@ -32,9 +32,9 @@ test('buildWarBotsRoomDirectory includes all playable maps plus live custom room
     {
       id: 'r3',
       room: 'custom-dead0000',
-      name: 'Finished BR',
+      name: 'Finished Match',
       map: 'cosmodrome',
-      mode: 'BR',
+      mode: 'FFA',
       game: 'warbots',
       clients: 1,
       bots: 0,

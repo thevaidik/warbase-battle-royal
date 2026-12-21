@@ -303,11 +303,9 @@ export class HumanoidBotDirector {
     const finalDesired =
       mode === 'CONQUEST' && humanCount === 0
         ? this.targetCount
-        : mode === 'BR'
-          ? Math.max(0, this.targetCount - humanCount)
-          : humanCount > 0
-            ? Math.max(0, Math.min(this.targetCount, this.targetCount - humanCount))
-            : 0;
+        : humanCount > 0
+          ? Math.max(0, Math.min(this.targetCount, this.targetCount - humanCount))
+          : 0;
 
     const removed: string[] = [];
     while (this.botNames.length > finalDesired) {
@@ -321,7 +319,7 @@ export class HumanoidBotDirector {
       const idx = this.serial++;
       const baseName = BOT_CALLSIGNS[idx % BOT_CALLSIGNS.length];
       const username = idx < BOT_CALLSIGNS.length ? baseName : `${baseName}-${idx}`;
-      const team = isTeamMode ? (idx % 2 === 0 ? 'A' : 'B') : `BR_${idx}`;
+      const team = isTeamMode ? (idx % 2 === 0 ? 'A' : 'B') : `FFA_${idx}`;
       const spawn = this.geometry.spawns[idx % this.geometry.spawns.length];
       const weaponId = idx % 3 === 0 ? 'm4' : idx % 3 === 1 ? 'ak47' : 'mp5';
       const weapon = getWeapon(weaponId)!;
@@ -336,7 +334,7 @@ export class HumanoidBotDirector {
         yaw: 0,
         pitch: 0,
         health: 100,
-        armor: mode === 'BR' ? 25 : 0,
+        armor: 0,
         kills: 0,
         deaths: 0,
         team,
@@ -448,7 +446,7 @@ export class HumanoidBotDirector {
       if (!bot || !brain) continue;
 
       if (bot.is_dead) {
-        if (mode !== 'BR' && brain.respawnAt > 0 && now >= brain.respawnAt) {
+        if (brain.respawnAt > 0 && now >= brain.respawnAt) {
           this.respawnBot(bot, brain, now);
         }
         continue;
@@ -482,9 +480,9 @@ export class HumanoidBotDirector {
         brain.strafeFlipAt = now + 1100 + Math.random() * 1300;
       }
 
-      const zDx = bot.x - zoneCenter[0];
-      const zDz = bot.z - zoneCenter[1];
-      const outsideSafeZone = mode === 'BR' && zDx * zDx + zDz * zDz > safeRadiusSq;
+      const outsideSafeZone = false;
+      void zoneCenter;
+      void safeRadiusSq;
 
       // 3. Tactical Brain + Route Planning
       if (now >= brain.planAt) {

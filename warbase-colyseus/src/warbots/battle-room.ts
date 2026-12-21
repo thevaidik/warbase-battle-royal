@@ -23,7 +23,6 @@ import { HumanoidBotDirector, type BotActor, type BotShotEvent } from './bot-ai.
 import { anonymousJoinLimiter, canonicalizeUsername, gameMessageLimiter, roomCreationLimiter } from '../abuse-protection.js';
 import { getConfiguredBattleAdmission } from '../admission.js';
 import { CHAT_RATE_LIMIT, CHAT_RATE_WINDOW_MS, normalizeChatChannel, pushChatHistory, sanitizeChatText, visibleChatHistoryForPlayer, type ChatMessageEntry } from '../chat.js';
-import { initBrZoneState, stepBrZone, type BrZoneControllerState } from './br-zone.js';
 import { tryPickupLoot } from './loot.js';
 import { invalidateDirectoryCache } from '../game-registry.js';
 
@@ -64,7 +63,7 @@ export const MAX_PENDING_MOVEMENT_INPUTS = 10;
 const MAX_JITTER_CATCHUP_TICKS = 6;
 const EMPTY_INPUT_JITTER_GRACE_TICKS = 8;
 
-type RoomMode = 'BR' | 'TDM' | 'FFA' | 'CONQUEST';
+type RoomMode = 'TDM' | 'FFA' | 'CONQUEST';
 
 interface PlayerRuntime {
   username: string;
@@ -139,15 +138,13 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   private vehicleSimulation!: VehicleSimulation;
   private vehicleStepCounter = 0;
   private botDirector!: HumanoidBotDirector;
-  private brZone!: BrZoneControllerState;
   private conquestState?: ConquestState;
   private readonly runtimeBySession = new Map<string, PlayerRuntime>();
   private readonly sessionByUsername = new Map<string, string>();
   private readonly clientBySession = new Map<string, Client>();
-  private readonly botZoneAccum = new Map<string, number>();
   private readonly chatHistory: ChatMessageEntry[] = [];
   private rewind: any;
-  private roomMode: RoomMode = 'BR';
+  private roomMode: RoomMode = 'CONQUEST';
   private roomKey = '';
   private roomDisplayName = '';
   private botSyncAt = 0;
@@ -180,15 +177,14 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
   onCreate(options: any) {
     const requestedMap = String(options?.map ?? options?.map_name ?? 'industrial').trim().toLowerCase();
     this.geometry = loadWorldGeometry(requestedMap, WARBOTS_MAPS) ?? loadWorldGeometry('industrial', WARBOTS_MAPS)!;
-    const modeRaw = String(options?.mode ?? 'BR').trim().toUpperCase();
-    this.roomMode = modeRaw === 'TDM' ? 'TDM' : modeRaw === 'FFA' ? 'FFA' : modeRaw === 'CONQUEST' ? 'CONQUEST' : 'BR';
+    const modeRaw = String(options?.mode ?? 'CONQUEST').trim().toUpperCase();
+    this.roomMode = modeRaw === 'TDM' ? 'TDM' : modeRaw === 'FFA' ? 'FFA' : 'CONQUEST';
     this.roomKey = String(options?.room ?? `${this.roomMode.toLowerCase()}-${this.geometry.name}`).trim();
     this.roomDisplayName = String(options?.name ?? `${this.geometry.name.toUpperCase()} (${this.roomMode})`).trim().slice(0, 48);
 
     this.state.map_name = this.geometry.name;
     this.state.room_mode = this.roomMode;
     this.state.room_state = 'active';
-    this.brZone = initBrZoneState(this.geometry, this.state);
     if (this.roomMode === 'CONQUEST') {
       this.conquestState = createConquestState(this.geometry.spawns);
       this.state.tickets_a = this.conquestState.ticketsA;
@@ -283,7 +279,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     p.reserve_ammo = activeWeapon.reserveMax;
     p.grenades = 2;
     p.health = 100;
-    p.armor = this.roomMode === 'BR' ? 25 : 0;
+    p.armor = 0;
     p.team = this.pickTeam();
 
     const spawn = this.geometry.spawns[Math.floor(Math.random() * this.geometry.spawns.length)];
@@ -413,9 +409,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     );
 
     this.stepGrenades(dt);
-    if (this.roomMode === 'BR') {
-      this.stepBattleRoyaleZone(dt);
-    } else if (this.roomMode === 'CONQUEST' && this.conquestState) {
+    if (this.roomMode === 'CONQUEST' && this.conquestState) {
       stepConquest(this.conquestState, this.state.players.values(), dt);
       this.syncConquestState();
     }
@@ -742,7 +736,6 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     target.is_dead = true;
     target.deaths++;
     target.animation = 'death';
-    if (this.roomMode === 'BR') target.alive_rank = this.countAlive() + 1;
 
     if (target.is_bot) {
       this.botDirector.markDead(target.username, Date.now());
@@ -789,10 +782,7 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
         void this.lock();
         this.updateRoomListing();
       }
-    } else {
-      this.broadcast('elimination', { killer: 'STORM', victim: target.username, weapon: 'zone', headshot: false });
     }
-    this.checkBattleRoyaleWin();
   }
 
   private handleReload(client: Client): void {
@@ -915,31 +905,8 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     }
   }
 
-  private stepBattleRoyaleZone(dt: number): void {
-    stepBrZone(
-      this.state,
-      this.brZone,
-      dt,
-      (player) => {
-        if (player.is_bot) return this.botZoneAccum.get(player.username) ?? 0;
-        const sid = this.sessionByUsername.get(player.username);
-        return sid ? (this.runtimeBySession.get(sid)?.zoneTickAccum ?? 0) : 0;
-      },
-      (player, nextAccum) => {
-        if (player.is_bot) {
-          this.botZoneAccum.set(player.username, nextAccum);
-        } else {
-          const sid = this.sessionByUsername.get(player.username);
-          const rt = sid ? this.runtimeBySession.get(sid) : undefined;
-          if (rt) rt.zoneTickAccum = nextAccum;
-        }
-      },
-      (player, dmg) => this.applyDamage(undefined, player, dmg, 'zone'),
-    );
-  }
-
   private handleRespawn(client: Client): void {
-    if (this.roomMode === 'BR' || this.state.room_state === 'finished') return;
+    if (this.state.room_state === 'finished') return;
     const rt = this.runtimeBySession.get(client.sessionId);
     const p = rt ? this.state.players.get(rt.username) : undefined;
     if (!rt || !p || !p.is_dead || Date.now() < rt.spawnAt) return;
@@ -994,7 +961,6 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
     );
     for (let i = 0; i < removed.length; i++) {
       this.state.players.delete(removed[i]);
-      this.botZoneAccum.delete(removed[i]);
     }
     for (let i = 0; i < joined.length; i++) {
       const bot = new PlayerState();
@@ -1035,24 +1001,6 @@ export class WarBotsBattleRoom extends Room<{ state: BattleState; input: WarBots
       void this.lock();
       this.updateRoomListing();
     }
-  }
-
-  private checkBattleRoyaleWin(): void {
-    if (this.roomMode !== 'BR' || this.state.room_state !== 'active' || this.state.players.size < 2) return;
-    let aliveCount = 0;
-    let soleSurvivor: PlayerState | undefined;
-    for (const p of this.state.players.values()) {
-      if (!p.is_dead) {
-        aliveCount++;
-        soleSurvivor = p;
-        if (aliveCount > 1) return;
-      }
-    }
-    this.state.winner = soleSurvivor?.username ?? 'DRAW';
-    if (soleSurvivor) soleSurvivor.alive_rank = 1;
-    this.state.room_state = 'finished';
-    void this.lock();
-    this.updateRoomListing();
   }
 
   private updateRoomListing(): void {

@@ -86,12 +86,12 @@ test('Anti-cheat rejects legacy hit claims, enforces RPM/ammo, and resolves serv
   }
 });
 
-test('Battle Royale keeps ground free of loot crates (matching WarBase) and rejects bogus loot pickups', async () => {
+test('WarBots keeps ground free of loot crates (matching WarBase) and rejects bogus loot pickups', async () => {
   const geo = loadWorldGeometry('cosmodrome', WARBOTS_MAPS);
   assert.ok(geo && geo.spawns.length > 0);
   const colyseus = await createTestServer();
   try {
-    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'BR', bots: 1 });
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'TDM', bots: 1 });
     const client = await colyseus.connectTo(room, { username: 'RoyaleOne', protocol_version: GAME_PROTOCOL_VERSION });
     const player = room.state.players.get('RoyaleOne')!;
     assert.equal(room.state.loot.size, 0);
@@ -168,23 +168,27 @@ test('RewindView respects crouching posture, TDM blocks friendly fire, and reloa
   }
 });
 
-test('BR storm damages outside players deterministically and finishes with Victory Royale', async () => {
+test('WarBots keeps WarBase modes only (rejects BR fallback) and finishes FFA at 20 eliminations', async () => {
   const colyseus = await createTestServer();
   try {
-    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'BR', bots: 0 });
-    await colyseus.connectTo(room, { username: 'Champ', protocol_version: GAME_PROTOCOL_VERSION });
-    await colyseus.connectTo(room, { username: 'Outside', protocol_version: GAME_PROTOCOL_VERSION });
-    const pOut = room.state.players.get('Outside')!;
-    pOut.x = room.state.zone_x + room.state.zone_radius + 50;
-    pOut.health = 3;
-    pOut.armor = 0;
+    const brFallback = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'BR', bots: 0 });
+    assert.notEqual(brFallback.state.room_mode, 'BR');
 
-    // Advance BR zone tick directly by 1.2s
-    (room as any).stepBattleRoyaleZone(1.2);
-    assert.equal(pOut.is_dead, true);
+    const room = await colyseus.createRoom<WarBotsBattleRoom>('warbots_battle', { map: 'cosmodrome', mode: 'FFA', bots: 0 });
+    await colyseus.connectTo(room, { username: 'Champ', protocol_version: GAME_PROTOCOL_VERSION });
+    await colyseus.connectTo(room, { username: 'Target', protocol_version: GAME_PROTOCOL_VERSION });
+    const champ = room.state.players.get('Champ')!;
+    const target = room.state.players.get('Target')!;
+    champ.kills = 19;
+    target.health = 10;
+    target.armor = 0;
+
+    (room as any).applyDamage(champ, target, 25, 'torso');
+    assert.equal(target.is_dead, true);
+    assert.equal(champ.kills, 20);
     assert.equal(room.state.room_state, 'finished');
     assert.equal(room.state.winner, 'Champ');
-    assert.equal(room.locked, true, 'Finished BR room should lock so next player gets a fresh match');
+    assert.equal(room.locked, true, 'Finished FFA room should lock cleanly');
   } finally {
     await colyseus.cleanup();
     await colyseus.shutdown();
